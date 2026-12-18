@@ -52,6 +52,7 @@ type Story = {
 
 const STORAGE_KEY = 'my-2026-wrapped';
 const DB_NAME = 'my-2026-wrapped-photos';
+const PHOTO_STORE = 'photos';
 
 const DEMO_STORY: Story = {
   name: 'Maya Lin',
@@ -128,7 +129,7 @@ function createBlankStory(): Story {
 
 function createEmptyChapter(index: number): Moment {
   const colors = ['coral', 'blue', 'gold', 'purple'];
-  const monthNum = String(((index % 12) + 1)).padStart(2, '0');
+  const monthNum = String((index % 12) + 1).padStart(2, '0');
   return {
     id: crypto.randomUUID(),
     month: pad2(index + 1),
@@ -201,123 +202,220 @@ function resolveImageUrl(imageRef: string, photoUrls: Record<string, string>): s
 }
 
 function openPhotoDb(): Promise<IDBDatabase> {
+  if (typeof indexedDB === 'undefined') {
+    return Promise.reject(new Error('IndexedDB is not available in this browser context.'));
+  }
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, 1);
     request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains('photos')) {
-        request.result.createObjectStore('photos');
+      if (!request.result.objectStoreNames.contains(PHOTO_STORE)) {
+        request.result.createObjectStore(PHOTO_STORE);
       }
     };
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onerror = () => reject(request.error ?? new Error('Could not open photo database.'));
+    request.onblocked = () => reject(new Error('Photo database is blocked by another tab.'));
+  });
+}
+
+async function readPhotoBlob(db: IDBDatabase, id: string): Promise<Blob | null> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PHOTO_STORE, 'readonly');
+    const get = tx.objectStore(PHOTO_STORE).get(id);
+    let result: unknown = null;
+    get.onsuccess = () => {
+      result = get.result;
+    };
+    get.onerror = () => reject(get.error ?? new Error('Failed to read saved photograph.'));
+    tx.oncomplete = () => resolve(result instanceof Blob ? result : null);
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to verify saved photograph.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Photo verification transaction was aborted.'));
   });
 }
 
 async function savePhoto(id: string, file: Blob): Promise<void> {
+  // Materialize an independent Blob from bytes so IndexedDB never retains a transient OS file handle.
+  const buffer = await file.arrayBuffer();
+  const blob = new Blob([buffer], { type: file.type || 'image/jpeg' });
   const db = await openPhotoDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction('photos', 'readwrite');
-    tx.objectStore('photos').put(file, id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-  db.close();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(PHOTO_STORE, 'readwrite');
+      tx.objectStore(PHOTO_STORE).put(blob, id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to store photograph in IndexedDB.'));
+      tx.onabort = () => reject(tx.error ?? new Error('Photograph storage was aborted (storage quota may be full).'));
+    });
+
+    const verified = await readPhotoBlob(db, id);
+    if (!verified || verified.size === 0) {
+      throw new Error('Photograph write could not be verified in browser storage.');
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function verifyPhotosInDb(ids: string[]): Promise<string[]> {
+  if (ids.length === 0) return [];
+  const db = await openPhotoDb();
+  try {
+    const missing: string[] = [];
+    for (const id of ids) {
+      const blob = await readPhotoBlob(db, id);
+      if (!blob || blob.size === 0) {
+        missing.push(id);
+      }
+    }
+    return missing;
+  } finally {
+    db.close();
+  }
 }
 
 async function removePhoto(id: string): Promise<void> {
   if (!isUploadedPhotoId(id)) return;
   const db = await openPhotoDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction('photos', 'readwrite');
-    tx.objectStore('photos').delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-  db.close();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(PHOTO_STORE, 'readwrite');
+      tx.objectStore(PHOTO_STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to delete photograph from IndexedDB.'));
+      tx.onabort = () => reject(tx.error ?? new Error('Photograph deletion was aborted.'));
+    });
+  } finally {
+    db.close();
+  }
 }
 
 async function loadPhotos(): Promise<Record<string, string>> {
   const db = await openPhotoDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction('photos', 'readonly');
-    const request = tx.objectStore('photos').getAllKeys();
-    request.onsuccess = () => {
-      const keys = request.result as string[];
+  try {
+    return await new Promise<Record<string, string>>((resolve, reject) => {
+      const tx = db.transaction(PHOTO_STORE, 'readonly');
+      const store = tx.objectStore(PHOTO_STORE);
       const urls: Record<string, string> = {};
-      let left = keys.length;
-      if (!left) {
-        db.close();
-        resolve(urls);
-        return;
-      }
-      keys.forEach((key) => {
-        const get = tx.objectStore('photos').get(key);
-        get.onsuccess = () => {
-          if (get.result instanceof Blob) {
-            urls[key] = URL.createObjectURL(get.result);
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          if (typeof cursor.key === 'string' && cursor.value instanceof Blob && cursor.value.size > 0) {
+            urls[cursor.key] = URL.createObjectURL(cursor.value);
           }
-          if (!--left) {
-            db.close();
-            resolve(urls);
-          }
-        };
-        get.onerror = () => {
-          if (!--left) {
-            db.close();
-            resolve(urls);
-          }
-        };
-      });
-    };
-    request.onerror = () => {
-      db.close();
-      reject(request.error);
-    };
-  });
+          cursor.continue();
+        }
+      };
+      cursorReq.onerror = () => reject(cursorReq.error ?? new Error('Failed to read saved photographs.'));
+      tx.oncomplete = () => resolve(urls);
+      tx.onerror = () => reject(tx.error ?? new Error('Photo retrieval transaction failed.'));
+      tx.onabort = () => reject(tx.error ?? new Error('Photo retrieval transaction was aborted.'));
+    });
+  } finally {
+    db.close();
+  }
 }
 
-function loadInitialStory(): { story: Story; isDemo: boolean } {
+function parseSavedStory(raw: string | null): Story | null {
+  if (!raw) return null;
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (!saved) return { story: DEMO_STORY, isDemo: true };
-    const parsed: unknown = JSON.parse(saved);
-    if (typeof parsed !== 'object' || parsed === null) return { story: DEMO_STORY, isDemo: true };
-    const candidate = parsed as Partial<Story>;
-    if (
-      typeof candidate.name !== 'string' ||
-      typeof candidate.year !== 'string' ||
-      typeof candidate.tagline !== 'string' ||
-      !Array.isArray(candidate.stats) ||
-      candidate.stats.length === 0 ||
-      !Array.isArray(candidate.moments) ||
-      !candidate.stats.every(
-        (item) => typeof item?.value === 'string' && typeof item.label === 'string' && typeof item.icon === 'string'
-      ) ||
-      !candidate.moments.every(
-        (item) =>
-          typeof item?.month === 'string' &&
-          typeof item.title === 'string' &&
-          typeof item.type === 'string' &&
-          typeof item.description === 'string' &&
-          typeof item.image === 'string' &&
-          typeof item.color === 'string'
-      )
-    ) {
-      return { story: DEMO_STORY, isDemo: true };
-    }
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    const candidate = parsed as Record<string, unknown>;
+    if (!Array.isArray(candidate.moments)) return null;
+
+    const fallbackStats = createBlankStory().stats;
+    const parsedStats =
+      Array.isArray(candidate.stats) && candidate.stats.length > 0
+        ? candidate.stats
+            .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+            .map((item, idx) => ({
+              value: typeof item.value === 'string' ? item.value : fallbackStats[idx % fallbackStats.length].value,
+              label: typeof item.label === 'string' ? item.label : fallbackStats[idx % fallbackStats.length].label,
+              icon: typeof item.icon === 'string' ? item.icon : fallbackStats[idx % fallbackStats.length].icon,
+            }))
+        : fallbackStats;
+
+    const colors = ['coral', 'blue', 'gold', 'purple'];
+    const parsedMoments = candidate.moments
+      .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+      .map((item, idx) => ({
+        id: typeof item.id === 'string' && item.id ? item.id : undefined,
+        month: typeof item.month === 'string' ? item.month : pad2(idx + 1),
+        date: typeof item.date === 'string' ? item.date : undefined,
+        title: typeof item.title === 'string' ? item.title : 'Untitled chapter',
+        type: typeof item.type === 'string' ? item.type : 'PERSONAL',
+        description: typeof item.description === 'string' ? item.description : '',
+        image: typeof item.image === 'string' ? item.image : '',
+        color: typeof item.color === 'string' && item.color ? item.color : colors[idx % colors.length],
+      }));
+
     return {
-      story: {
-        name: candidate.name,
-        year: candidate.year,
-        tagline: candidate.tagline,
-        stats: candidate.stats,
-        moments: normalizeMoments(candidate.moments),
-      },
-      isDemo: false,
+      name: typeof candidate.name === 'string' ? candidate.name : 'Your name',
+      year: typeof candidate.year === 'string' ? candidate.year : '2026',
+      tagline: typeof candidate.tagline === 'string' ? candidate.tagline : createBlankStory().tagline,
+      stats: parsedStats.length > 0 ? parsedStats : fallbackStats,
+      moments: normalizeMoments(parsedMoments),
     };
   } catch {
-    return { story: DEMO_STORY, isDemo: true };
+    return null;
   }
+}
+
+function readSavedStoryFromStorage(): Story | null {
+  try {
+    return parseSavedStory(localStorage.getItem(STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function saveStoryToStorage(storyToSave: Story): Story {
+  const normalized: Story = {
+    ...storyToSave,
+    moments: normalizeMoments(storyToSave.moments),
+  };
+  const serialized = JSON.stringify(normalized);
+  try {
+    localStorage.setItem(STORAGE_KEY, serialized);
+  } catch {
+    throw new Error('Browser localStorage is unavailable or full. Your story could not be saved.');
+  }
+
+  let readBackRaw: string | null = null;
+  try {
+    readBackRaw = localStorage.getItem(STORAGE_KEY);
+  } catch {
+    throw new Error('Could not verify saved story in browser localStorage.');
+  }
+
+  const verified = parseSavedStory(readBackRaw);
+  if (
+    !verified ||
+    verified.name !== normalized.name ||
+    verified.year !== normalized.year ||
+    verified.tagline !== normalized.tagline ||
+    verified.moments.length !== normalized.moments.length ||
+    !verified.moments.every(
+      (m, idx) =>
+        m.title === normalized.moments[idx].title &&
+        m.description === normalized.moments[idx].description &&
+        m.date === normalized.moments[idx].date &&
+        m.image === normalized.moments[idx].image
+    )
+  ) {
+    throw new Error('Saved story verification failed in localStorage. Please check browser storage permissions.');
+  }
+
+  return normalized;
+}
+
+function loadInitialStory(): { story: Story; isDemo: boolean; hasSavedStory: boolean } {
+  const saved = readSavedStoryFromStorage();
+  if (saved) {
+    return { story: saved, isDemo: false, hasSavedStory: true };
+  }
+  return { story: DEMO_STORY, isDemo: true, hasSavedStory: false };
 }
 
 function PhotoSurface({
@@ -364,13 +462,17 @@ function App() {
   const initial = useMemo(() => loadInitialStory(), []);
   const [story, setStory] = useState<Story>(initial.story);
   const [isDemo, setIsDemo] = useState<boolean>(initial.isDemo);
+  const [hasSavedStory, setHasSavedStory] = useState<boolean>(initial.hasSavedStory);
   const [slide, setSlide] = useState(0);
   const [editorOpen, setEditorOpen] = useState(false);
   const [seedOnOpen, setSeedOnOpen] = useState(false);
   const [shareLabel, setShareLabel] = useState('Share story');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [photoUrls, setPhotoUrls] = useState<Record<string, string>>({});
+  const [saveNotice, setSaveNotice] = useState<string>('');
+  const [storageWarning, setStorageWarning] = useState<string>('');
   const photoUrlsRef = useRef<Record<string, string>>({});
+  const noticeTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     photoUrlsRef.current = photoUrls;
@@ -387,22 +489,19 @@ function App() {
         setPhotoUrls(urls);
       })
       .catch(() => {
-        if (!cancelled) setPhotoUrls({});
+        if (!cancelled) {
+          setPhotoUrls({});
+          setStorageWarning('Browser photo storage (IndexedDB) could not be read. Uploaded photos may not appear.');
+        }
       });
     return () => {
       cancelled = true;
       Object.values(photoUrlsRef.current).forEach(URL.revokeObjectURL);
+      if (noticeTimerRef.current !== undefined) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
     };
   }, []);
-
-  useEffect(() => {
-    if (isDemo) return;
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(story));
-    } catch {
-      /* Storage can be unavailable in private or restricted browsing contexts. */
-    }
-  }, [story, isDemo]);
 
   useEffect(() => {
     if (story.moments.length === 0) {
@@ -412,6 +511,16 @@ function App() {
     }
     setSlide((prev) => (prev >= story.moments.length ? story.moments.length - 1 : prev));
   }, [story.moments.length]);
+
+  const showSaveNotice = (message: string) => {
+    setSaveNotice(message);
+    if (noticeTimerRef.current !== undefined) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      setSaveNotice('');
+    }, 5000);
+  };
 
   const safeSlide = story.moments.length > 0 ? slide % story.moments.length : 0;
   const current = story.moments[safeSlide];
@@ -443,28 +552,38 @@ function App() {
   };
 
   const startBlankJournal = () => {
-    const blank = createBlankStory();
+    const blank = saveStoryToStorage(createBlankStory());
     setIsDemo(false);
+    setHasSavedStory(true);
     setStory(blank);
     setSlide(0);
     setIsFullscreen(false);
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(blank));
-    } catch {
-      /* Ignore storage quota errors. */
-    }
+    showSaveNotice('Started a blank journal saved in this browser.');
   };
 
-  const loadDemoJournal = () => {
+  // Non-destructive demo preview: never deletes or overwrites saved localStorage/IndexedDB data.
+  const previewDemoJournal = () => {
+    const savedExists = Boolean(readSavedStoryFromStorage());
+    setHasSavedStory(savedExists);
     setStory(DEMO_STORY);
     setIsDemo(true);
     setSlide(0);
     setIsFullscreen(false);
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch {
-      /* Ignore storage errors. */
+  };
+
+  const restoreSavedJournal = () => {
+    const saved = readSavedStoryFromStorage();
+    if (!saved) {
+      setHasSavedStory(false);
+      setStorageWarning('No saved journal was found in browser localStorage.');
+      return;
     }
+    setStory(saved);
+    setIsDemo(false);
+    setHasSavedStory(true);
+    setSlide(0);
+    setIsFullscreen(false);
+    setStorageWarning('');
   };
 
   const share = async () => {
@@ -538,7 +657,7 @@ function App() {
           <a href="#moments">the moments</a>
           <a href="#story">your story</a>
           {!isDemo && (
-            <button onClick={loadDemoJournal} className="edit-link nav-subtle-action" type="button">
+            <button onClick={previewDemoJournal} className="edit-link nav-subtle-action" type="button">
               <RotateCcw size={13} /> View demo
             </button>
           )}
@@ -565,22 +684,68 @@ function App() {
         <aside className="demo-banner page-pad" aria-label="Demo journal notice">
           <div className="demo-banner-copy">
             <span className="demo-badge">
-              <Sparkles size={11} /> DEMO JOURNAL
+              <Sparkles size={11} /> {hasSavedStory ? 'DEMO PREVIEW' : 'DEMO JOURNAL'}
             </span>
             <p>
-              Previewing sample story &amp; fictional chapters for <strong>{story.name}</strong>. Your edits stay
-              privately in this browser.
+              {hasSavedStory ? (
+                <>
+                  Previewing sample story for <strong>{story.name}</strong>. Your personal saved journal is safely
+                  preserved in this browser.
+                </>
+              ) : (
+                <>
+                  Previewing sample story &amp; fictional chapters for <strong>{story.name}</strong>. Your edits stay
+                  privately in this browser.
+                </>
+              )}
             </p>
           </div>
           <div className="demo-banner-actions">
-            <button type="button" className="demo-btn demo-btn-primary" onClick={() => openEditor(false)}>
-              <Pencil size={13} /> Customize story
-            </button>
-            <button type="button" className="demo-btn demo-btn-ghost" onClick={startBlankJournal}>
-              <FilePlus2 size={13} /> Start blank journal
-            </button>
+            {hasSavedStory ? (
+              <button type="button" className="demo-btn demo-btn-primary" onClick={restoreSavedJournal}>
+                <RotateCcw size={13} /> Back to my saved story
+              </button>
+            ) : (
+              <>
+                <button type="button" className="demo-btn demo-btn-primary" onClick={() => openEditor(false)}>
+                  <Pencil size={13} /> Customize story
+                </button>
+                <button
+                  type="button"
+                  className="demo-btn demo-btn-ghost"
+                  onClick={() => {
+                    try {
+                      startBlankJournal();
+                    } catch (err) {
+                      setStorageWarning(err instanceof Error ? err.message : 'Could not initialize blank journal.');
+                    }
+                  }}
+                >
+                  <FilePlus2 size={13} /> Start blank journal
+                </button>
+              </>
+            )}
           </div>
         </aside>
+      )}
+
+      {(saveNotice || storageWarning) && (
+        <div
+          className={`status-banner page-pad ${storageWarning ? 'status-banner-error' : 'status-banner-ok'}`}
+          role="status"
+        >
+          <span>{storageWarning || saveNotice}</span>
+          <button
+            type="button"
+            aria-label="Dismiss message"
+            onClick={() => {
+              setSaveNotice('');
+              setStorageWarning('');
+            }}
+          >
+            <X size={14} />
+          </button>
+        </div>
       )}
 
       <section className="hero page-pad" id="home">
@@ -816,8 +981,8 @@ function App() {
               <button type="button" className="button button-light" onClick={() => openEditor(true)}>
                 <Plus size={14} /> Add your first chapter
               </button>
-              <button type="button" className="text-action" onClick={loadDemoJournal}>
-                <RotateCcw size={14} /> Load example journal
+              <button type="button" className="text-action" onClick={previewDemoJournal}>
+                <RotateCcw size={14} /> View example journal
               </button>
             </div>
           </div>
@@ -1031,34 +1196,66 @@ function App() {
           <Editor
             story={story}
             isDemo={isDemo}
+            hasSavedStory={hasSavedStory}
             photoUrls={photoUrls}
             seedChapterIfEmpty={seedOnOpen}
             onClose={() => setEditorOpen(false)}
+            onRestoreSaved={() => {
+              restoreSavedJournal();
+              setEditorOpen(false);
+            }}
             onSave={async (next, removedPhotoIds) => {
+              const normalizedDraft: Story = {
+                ...next,
+                moments: normalizeMoments(next.moments),
+              };
+              const requiredUploadedIds = normalizedDraft.moments
+                .map((m) => m.image)
+                .filter(isUploadedPhotoId);
+
+              const missingIds = await verifyPhotosInDb(requiredUploadedIds);
+              if (missingIds.length > 0) {
+                throw new Error(
+                  'One or more uploaded photographs could not be verified in IndexedDB. Please re-select the photo and save again.'
+                );
+              }
+
+              const persisted = saveStoryToStorage(normalizedDraft);
+
               for (const id of removedPhotoIds) {
-                await removePhoto(id).catch(() => {});
+                if (!requiredUploadedIds.includes(id)) {
+                  await removePhoto(id).catch(() => {});
+                }
               }
               if (removedPhotoIds.length > 0) {
                 setPhotoUrls((prev) => {
                   const copy = { ...prev };
                   for (const id of removedPhotoIds) {
-                    if (copy[id]) URL.revokeObjectURL(copy[id]);
-                    delete copy[id];
+                    if (!requiredUploadedIds.includes(id)) {
+                      if (copy[id]) URL.revokeObjectURL(copy[id]);
+                      delete copy[id];
+                    }
                   }
                   return copy;
                 });
               }
-              const normalized: Story = {
-                ...next,
-                moments: normalizeMoments(next.moments),
-              };
+
               setIsDemo(false);
-              setStory(normalized);
+              setHasSavedStory(true);
+              setStory(persisted);
               setSlide(0);
+              setStorageWarning('');
               setEditorOpen(false);
+              const photoCount = requiredUploadedIds.length;
+              showSaveNotice(
+                photoCount > 0
+                  ? `Saved ${persisted.moments.length} chapters and ${photoCount} uploaded ${photoCount === 1 ? 'photo' : 'photos'} to this browser.`
+                  : `Saved ${persisted.moments.length} ${persisted.moments.length === 1 ? 'chapter' : 'chapters'} to this browser.`
+              );
             }}
             onStartBlank={async () => {
               const oldIds = story.moments.map((m) => m.image).filter(isUploadedPhotoId);
+              startBlankJournal();
               for (const id of oldIds) {
                 await removePhoto(id).catch(() => {});
               }
@@ -1072,11 +1269,10 @@ function App() {
                   return copy;
                 });
               }
-              startBlankJournal();
               setEditorOpen(false);
             }}
-            onLoadDemo={() => {
-              loadDemoJournal();
+            onPreviewDemo={() => {
+              previewDemoJournal();
               setEditorOpen(false);
             }}
             onPhoto={async (file) => {
@@ -1174,23 +1370,27 @@ function GalleryThumb({ src, alt }: { src: string; alt: string }) {
 function Editor({
   story,
   isDemo,
+  hasSavedStory,
   photoUrls,
   seedChapterIfEmpty,
   onClose,
+  onRestoreSaved,
   onSave,
   onStartBlank,
-  onLoadDemo,
+  onPreviewDemo,
   onPhoto,
   onDiscardUnsavedPhotos,
 }: {
   story: Story;
   isDemo: boolean;
+  hasSavedStory: boolean;
   photoUrls: Record<string, string>;
   seedChapterIfEmpty: boolean;
   onClose: () => void;
+  onRestoreSaved: () => void;
   onSave: (story: Story, removedPhotoIds: string[]) => Promise<void>;
   onStartBlank: () => Promise<void>;
-  onLoadDemo: () => void;
+  onPreviewDemo: () => void;
   onPhoto: (file: File) => Promise<string>;
   onDiscardUnsavedPhotos: (ids: string[]) => Promise<void>;
 }) {
@@ -1204,7 +1404,10 @@ function Editor({
   });
   const [openChapterIndex, setOpenChapterIndex] = useState<number>(0);
   const [uploadError, setUploadError] = useState<string>('');
+  const [saveError, setSaveError] = useState<string>('');
+  const [uploadingCount, setUploadingCount] = useState<number>(0);
   const [isSaving, setIsSaving] = useState(false);
+  const [confirmBlank, setConfirmBlank] = useState(false);
   const pendingDeleteRef = useRef<Set<string>>(new Set());
   const newlyUploadedRef = useRef<Set<string>>(new Set());
 
@@ -1253,11 +1456,28 @@ function Editor({
   };
 
   const handleSave = async () => {
+    if (uploadingCount > 0) return;
+    setSaveError('');
     setIsSaving(true);
     try {
       await onSave(draft, Array.from(pendingDeleteRef.current));
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Could not save your story to browser storage.');
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleStartBlankClick = async () => {
+    if (hasSavedStory && !confirmBlank) {
+      setConfirmBlank(true);
+      return;
+    }
+    setSaveError('');
+    try {
+      await onStartBlank();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Could not reset to blank journal.');
     }
   };
 
@@ -1296,10 +1516,21 @@ function Editor({
 
         {isDemo && (
           <div className="editor-demo-strip">
-            <span>Currently editing the demo journal. Save to keep as yours, or start blank.</span>
-            <button type="button" onClick={() => void onStartBlank()}>
-              Start blank
-            </button>
+            {hasSavedStory ? (
+              <>
+                <span>You have a saved personal journal. Saving here will replace it with this edited demo.</span>
+                <button type="button" onClick={onRestoreSaved}>
+                  Back to my story
+                </button>
+              </>
+            ) : (
+              <>
+                <span>Currently editing the demo journal. Save to keep as yours, or start blank.</span>
+                <button type="button" onClick={() => void handleStartBlankClick()}>
+                  Start blank
+                </button>
+              </>
+            )}
           </div>
         )}
 
@@ -1351,7 +1582,11 @@ function Editor({
             </span>
           </div>
 
-          {uploadError && <p className="editor-error field-wide">{uploadError}</p>}
+          {(uploadError || saveError) && (
+            <p className="editor-error field-wide" role="alert">
+              {saveError || uploadError}
+            </p>
+          )}
 
           {draft.moments.map((item, i) => {
             const chapterNum = pad2(i + 1);
@@ -1407,7 +1642,9 @@ function Editor({
                     />
                   </label>
                   <div className="photo-editor field-wide">
-                    {previewUrl && <EditorThumb key={previewUrl} src={previewUrl} alt={`Selected chapter ${chapterNum}`} />}
+                    {previewUrl && (
+                      <EditorThumb key={previewUrl} src={previewUrl} alt={`Selected chapter ${chapterNum}`} />
+                    )}
                     <label className="upload-button">
                       <Upload size={14} />
                       {item.image ? 'Replace photograph' : 'Add a photograph'}
@@ -1427,6 +1664,8 @@ function Editor({
                             return;
                           }
                           setUploadError('');
+                          setSaveError('');
+                          setUploadingCount((c) => c + 1);
                           try {
                             const id = await onPhoto(file);
                             newlyUploadedRef.current.add(id);
@@ -1439,9 +1678,12 @@ function Editor({
                               }
                             }
                             updateMoment(i, 'image', id);
-                          } catch {
-                            setUploadError('Could not save that photograph in this browser.');
+                          } catch (err) {
+                            setUploadError(
+                              err instanceof Error ? err.message : 'Could not save that photograph in this browser.'
+                            );
                           } finally {
+                            setUploadingCount((c) => Math.max(0, c - 1));
                             input.value = '';
                           }
                         }}
@@ -1482,17 +1724,34 @@ function Editor({
 
         <div className="editor-footer">
           <div className="editor-footer-links">
-            <button type="button" className="reset-button" onClick={() => void onStartBlank()}>
-              Start blank journal
-            </button>
+            {confirmBlank ? (
+              <>
+                <button type="button" className="reset-button reset-danger" onClick={() => void handleStartBlankClick()}>
+                  Confirm clear &amp; start blank
+                </button>
+                <button type="button" className="reset-button" onClick={() => setConfirmBlank(false)}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button type="button" className="reset-button" onClick={() => void handleStartBlankClick()}>
+                Start blank journal
+              </button>
+            )}
             {!isDemo && (
-              <button type="button" className="reset-button" onClick={onLoadDemo}>
-                Reset to demo
+              <button type="button" className="reset-button" onClick={onPreviewDemo}>
+                View demo
               </button>
             )}
           </div>
-          <button type="button" className="button button-light" disabled={isSaving} onClick={() => void handleSave()}>
-            <Check size={15} /> {isSaving ? 'Saving...' : 'Save your story'}
+          <button
+            type="button"
+            className="button button-light"
+            disabled={isSaving || uploadingCount > 0}
+            onClick={() => void handleSave()}
+          >
+            <Check size={15} />{' '}
+            {uploadingCount > 0 ? 'Uploading photo...' : isSaving ? 'Saving & verifying...' : 'Save your story'}
           </button>
         </div>
       </motion.div>

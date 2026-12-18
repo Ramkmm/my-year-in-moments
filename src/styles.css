@@ -50,6 +50,12 @@
 .editor-footer-links{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .editor-thumb-fallback{width:100%;padding:20px;display:flex;align-items:center;justify-content:center;gap:8px;background:#e5dfe8;color:#5a5060;font-size:11px;margin-bottom:5px}
 .reset-button{max-width:none}
+.reset-danger{color:#9a2b2b;font-weight:600}
+.editor-footer .button:disabled{opacity:.6;cursor:not-allowed;transform:none}
+.status-banner{padding-top:10px;padding-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;border-bottom:1px solid rgba(255,255,255,.12)}
+.status-banner button{background:none;border:0;color:inherit;cursor:pointer;display:grid;place-items:center;padding:4px}
+.status-banner-ok{background:rgba(167,224,184,.12);color:#d9f5e0;border-bottom-color:rgba(167,224,184,.28)}
+.status-banner-error{background:rgba(242,145,145,.15);color:#ffd6d6;border-bottom-color:rgba(242,145,145,.34)}
 
 @media(max-width:600px){
   .nav-mobile-actions{display:flex;align-items:center;gap:10px}
