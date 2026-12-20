@@ -1,20 +1,25 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
+import type { User } from '@supabase/supabase-js';
 import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   ArrowUpRight,
   CalendarDays,
   Camera,
   Check,
   ChevronDown,
+  Cloud,
   Compass,
   Download,
   FilePlus2,
   Heart,
-  ImageOff,
   Layers3,
+  LogIn,
+  LogOut,
+  MapPin,
   Maximize2,
   Menu,
   Pencil,
@@ -27,126 +32,63 @@ import {
   Sun,
   Trash2,
   Upload,
+  UserPlus,
+  Users,
   X,
   Zap,
 } from 'lucide-react';
-
-type Stat = { value: string; label: string; icon: string };
-type Moment = {
-  id?: string;
-  month: string;
-  date?: string;
-  title: string;
-  type: string;
-  description: string;
-  image: string;
-  color: string;
-};
-type Story = {
-  name: string;
-  year: string;
-  tagline: string;
-  stats: Stat[];
-  moments: Moment[];
-};
-
-const STORAGE_KEY = 'my-2026-wrapped';
-const DB_NAME = 'my-2026-wrapped-photos';
-const PHOTO_STORE = 'photos';
-
-const DEMO_STORY: Story = {
-  name: 'Maya Lin',
-  year: '2026',
-  tagline: 'A year of quiet mornings, coastal detours, long tables, and late-night breakthroughs.',
-  stats: [
-    { value: '18', label: 'sunrises caught early', icon: '✳' },
-    { value: '4', label: 'coastal towns explored', icon: '⌁' },
-    { value: '365', label: 'days in my own orbit', icon: '♡' },
-    { value: '42', label: 'film frames developed', icon: '✧' },
-  ],
-  moments: [
-    {
-      id: 'demo-1',
-      month: '01',
-      date: '2026-01-14',
-      title: 'Quiet mornings at Cornerstone',
-      type: 'PERSONAL',
-      description:
-        'January began with an empty linen notebook, stoneware coffee by a sunlit window, and a promise to move at a steadier pace.',
-      image: '/moments/demo-1.jpg',
-      color: 'coral',
-    },
-    {
-      id: 'demo-2',
-      month: '02',
-      date: '2026-04-19',
-      title: 'Dusk above the cliffs',
-      type: 'TRAVEL',
-      description:
-        'A spontaneous spring train down the coast, salty wind on the stone terrace, and the horizon glowing amber before nightfall.',
-      image: '/moments/demo-2.jpg',
-      color: 'blue',
-    },
-    {
-      id: 'demo-3',
-      month: '03',
-      date: '2026-07-26',
-      title: 'Supper under string lights',
-      type: 'FRIENDS & FAMILY',
-      description:
-        'Wildflowers in glass jars, warm bread passed across the wooden table, and six hours of unhurried laughter in the garden.',
-      image: '/moments/demo-3.jpg',
-      color: 'gold',
-    },
-    {
-      id: 'demo-4',
-      month: '04',
-      date: '2026-10-08',
-      title: 'After hours, in orbit',
-      type: 'CREATIVE',
-      description:
-        'Midnight ink sketches under the brass lamp, city lights blurred past the windowpane, and the night the big project finally clicked.',
-      image: '/moments/demo-4.jpg',
-      color: 'purple',
-    },
-  ],
-};
-
-function createBlankStory(): Story {
-  return {
-    name: 'Your name',
-    year: '2026',
-    tagline: 'Your year, in your own words. Open the editor to add your first chapter and photos.',
-    stats: [
-      { value: '0', label: 'chapters captured', icon: '✳' },
-      { value: '0', label: 'places visited', icon: '⌁' },
-      { value: '365', label: 'days of showing up', icon: '♡' },
-      { value: '0', label: 'moments kept', icon: '✧' },
-    ],
-    moments: [],
-  };
-}
-
-function createEmptyChapter(index: number): Moment {
-  const colors = ['coral', 'blue', 'gold', 'purple'];
-  const monthNum = String((index % 12) + 1).padStart(2, '0');
-  return {
-    id: crypto.randomUUID(),
-    month: pad2(index + 1),
-    date: `2026-${monthNum}-01`,
-    title: 'New chapter',
-    type: 'PERSONAL',
-    description: '',
-    image: '',
-    color: colors[index % colors.length],
-  };
-}
+import { AuthModal } from './components/AuthModal';
+import { GroupsModal } from './components/GroupsModal';
+import { EditorThumb, GalleryThumb, PhotoSurface } from './components/PhotoSurface';
+import { ShareControls } from './components/ShareControls';
+import { ShareView } from './components/ShareView';
+import {
+  bundleToStory,
+  createCloudYearbook,
+  deleteCloudYearbook,
+  describePlanSummary,
+  fetchProfileAndLimits,
+  fetchUserYearbooks,
+  formatCloudError,
+  importLocalStoryToCloud,
+  saveCloudYearbook,
+  toggleYearbookPublicShare,
+  type PendingCloudUpload,
+} from './lib/cloudStore';
+import {
+  DEMO_STORY,
+  createBlankStory,
+  createEmptyChapter,
+  isLocalUploadedPhotoId,
+  loadLocalPhotos,
+  normalizeMoments,
+  readSavedStoryFromStorage,
+  removeLocalPhoto,
+  resolveImageUrl,
+  saveLocalPhoto,
+  saveStoryToStorage,
+  verifyLocalPhotosInDb,
+} from './lib/localBackup';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
+import {
+  EVENT_CATEGORIES,
+  MOMENT_SCOPES,
+  categoryLabel,
+  formatBytes,
+  generateShareSlug,
+  pad2,
+  type CloudYearbookBundle,
+  type EventCategory,
+  type Moment,
+  type MomentScope,
+  type PlanLimitRow,
+  type PlanTier,
+  type ProfileRow,
+  type Stat,
+  type Story,
+} from './types/journal';
 
 const iconMap: Record<string, typeof Sparkles> = { '✳': Sparkles, '⌁': Compass, '♡': Heart, '✧': Star };
-
-function pad2(n: number): string {
-  return String(Math.max(0, n)).padStart(2, '0');
-}
 
 function chapterCountWord(count: number): string {
   const words = ['Zero', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten'];
@@ -169,248 +111,12 @@ function formatMomentDate(dateStr?: string): string {
 
 function formatMomentMeta(moment: Moment): string {
   const formattedDate = formatMomentDate(moment.date);
-  const type = moment.type.trim();
+  const type = moment.category ? categoryLabel(moment.category) : moment.type.trim();
   if (type && formattedDate) return `${type} · ${formattedDate}`;
   return type || formattedDate || 'CHAPTER';
 }
 
-function sanitizeImageRef(image: string): string {
-  if (image.startsWith('blob:') || image.startsWith('data:') || image.startsWith('http')) {
-    return '';
-  }
-  return image;
-}
-
-function normalizeMoments(moments: Moment[]): Moment[] {
-  return moments.map((item, idx) => ({
-    ...item,
-    id: item.id || `chapter-${idx}-${item.title}`,
-    month: pad2(idx + 1),
-    image: sanitizeImageRef(item.image),
-  }));
-}
-
-function isUploadedPhotoId(imageRef: string): boolean {
-  return Boolean(imageRef) && !imageRef.startsWith('/') && !imageRef.startsWith('./');
-}
-
-function resolveImageUrl(imageRef: string, photoUrls: Record<string, string>): string {
-  if (!imageRef) return '';
-  if (photoUrls[imageRef]) return photoUrls[imageRef];
-  if (imageRef.startsWith('/') || imageRef.startsWith('./')) return imageRef;
-  return '';
-}
-
-function openPhotoDb(): Promise<IDBDatabase> {
-  if (typeof indexedDB === 'undefined') {
-    return Promise.reject(new Error('IndexedDB is not available in this browser context.'));
-  }
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains(PHOTO_STORE)) {
-        request.result.createObjectStore(PHOTO_STORE);
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('Could not open photo database.'));
-    request.onblocked = () => reject(new Error('Photo database is blocked by another tab.'));
-  });
-}
-
-async function readPhotoBlob(db: IDBDatabase, id: string): Promise<Blob | null> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(PHOTO_STORE, 'readonly');
-    const get = tx.objectStore(PHOTO_STORE).get(id);
-    let result: unknown = null;
-    get.onsuccess = () => {
-      result = get.result;
-    };
-    get.onerror = () => reject(get.error ?? new Error('Failed to read saved photograph.'));
-    tx.oncomplete = () => resolve(result instanceof Blob ? result : null);
-    tx.onerror = () => reject(tx.error ?? new Error('Failed to verify saved photograph.'));
-    tx.onabort = () => reject(tx.error ?? new Error('Photo verification transaction was aborted.'));
-  });
-}
-
-async function savePhoto(id: string, file: Blob): Promise<void> {
-  // Materialize an independent Blob from bytes so IndexedDB never retains a transient OS file handle.
-  const buffer = await file.arrayBuffer();
-  const blob = new Blob([buffer], { type: file.type || 'image/jpeg' });
-  const db = await openPhotoDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(PHOTO_STORE, 'readwrite');
-      tx.objectStore(PHOTO_STORE).put(blob, id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to store photograph in IndexedDB.'));
-      tx.onabort = () => reject(tx.error ?? new Error('Photograph storage was aborted (storage quota may be full).'));
-    });
-
-    const verified = await readPhotoBlob(db, id);
-    if (!verified || verified.size === 0) {
-      throw new Error('Photograph write could not be verified in browser storage.');
-    }
-  } finally {
-    db.close();
-  }
-}
-
-async function verifyPhotosInDb(ids: string[]): Promise<string[]> {
-  if (ids.length === 0) return [];
-  const db = await openPhotoDb();
-  try {
-    const missing: string[] = [];
-    for (const id of ids) {
-      const blob = await readPhotoBlob(db, id);
-      if (!blob || blob.size === 0) {
-        missing.push(id);
-      }
-    }
-    return missing;
-  } finally {
-    db.close();
-  }
-}
-
-async function removePhoto(id: string): Promise<void> {
-  if (!isUploadedPhotoId(id)) return;
-  const db = await openPhotoDb();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(PHOTO_STORE, 'readwrite');
-      tx.objectStore(PHOTO_STORE).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to delete photograph from IndexedDB.'));
-      tx.onabort = () => reject(tx.error ?? new Error('Photograph deletion was aborted.'));
-    });
-  } finally {
-    db.close();
-  }
-}
-
-async function loadPhotos(): Promise<Record<string, string>> {
-  const db = await openPhotoDb();
-  try {
-    return await new Promise<Record<string, string>>((resolve, reject) => {
-      const tx = db.transaction(PHOTO_STORE, 'readonly');
-      const store = tx.objectStore(PHOTO_STORE);
-      const urls: Record<string, string> = {};
-      const cursorReq = store.openCursor();
-      cursorReq.onsuccess = () => {
-        const cursor = cursorReq.result;
-        if (cursor) {
-          if (typeof cursor.key === 'string' && cursor.value instanceof Blob && cursor.value.size > 0) {
-            urls[cursor.key] = URL.createObjectURL(cursor.value);
-          }
-          cursor.continue();
-        }
-      };
-      cursorReq.onerror = () => reject(cursorReq.error ?? new Error('Failed to read saved photographs.'));
-      tx.oncomplete = () => resolve(urls);
-      tx.onerror = () => reject(tx.error ?? new Error('Photo retrieval transaction failed.'));
-      tx.onabort = () => reject(tx.error ?? new Error('Photo retrieval transaction was aborted.'));
-    });
-  } finally {
-    db.close();
-  }
-}
-
-function parseSavedStory(raw: string | null): Story | null {
-  if (!raw) return null;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== 'object' || parsed === null) return null;
-    const candidate = parsed as Record<string, unknown>;
-    if (!Array.isArray(candidate.moments)) return null;
-
-    const fallbackStats = createBlankStory().stats;
-    const parsedStats =
-      Array.isArray(candidate.stats) && candidate.stats.length > 0
-        ? candidate.stats
-            .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
-            .map((item, idx) => ({
-              value: typeof item.value === 'string' ? item.value : fallbackStats[idx % fallbackStats.length].value,
-              label: typeof item.label === 'string' ? item.label : fallbackStats[idx % fallbackStats.length].label,
-              icon: typeof item.icon === 'string' ? item.icon : fallbackStats[idx % fallbackStats.length].icon,
-            }))
-        : fallbackStats;
-
-    const colors = ['coral', 'blue', 'gold', 'purple'];
-    const parsedMoments = candidate.moments
-      .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
-      .map((item, idx) => ({
-        id: typeof item.id === 'string' && item.id ? item.id : undefined,
-        month: typeof item.month === 'string' ? item.month : pad2(idx + 1),
-        date: typeof item.date === 'string' ? item.date : undefined,
-        title: typeof item.title === 'string' ? item.title : 'Untitled chapter',
-        type: typeof item.type === 'string' ? item.type : 'PERSONAL',
-        description: typeof item.description === 'string' ? item.description : '',
-        image: typeof item.image === 'string' ? item.image : '',
-        color: typeof item.color === 'string' && item.color ? item.color : colors[idx % colors.length],
-      }));
-
-    return {
-      name: typeof candidate.name === 'string' ? candidate.name : 'Your name',
-      year: typeof candidate.year === 'string' ? candidate.year : '2026',
-      tagline: typeof candidate.tagline === 'string' ? candidate.tagline : createBlankStory().tagline,
-      stats: parsedStats.length > 0 ? parsedStats : fallbackStats,
-      moments: normalizeMoments(parsedMoments),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function readSavedStoryFromStorage(): Story | null {
-  try {
-    return parseSavedStory(localStorage.getItem(STORAGE_KEY));
-  } catch {
-    return null;
-  }
-}
-
-function saveStoryToStorage(storyToSave: Story): Story {
-  const normalized: Story = {
-    ...storyToSave,
-    moments: normalizeMoments(storyToSave.moments),
-  };
-  const serialized = JSON.stringify(normalized);
-  try {
-    localStorage.setItem(STORAGE_KEY, serialized);
-  } catch {
-    throw new Error('Browser localStorage is unavailable or full. Your story could not be saved.');
-  }
-
-  let readBackRaw: string | null = null;
-  try {
-    readBackRaw = localStorage.getItem(STORAGE_KEY);
-  } catch {
-    throw new Error('Could not verify saved story in browser localStorage.');
-  }
-
-  const verified = parseSavedStory(readBackRaw);
-  if (
-    !verified ||
-    verified.name !== normalized.name ||
-    verified.year !== normalized.year ||
-    verified.tagline !== normalized.tagline ||
-    verified.moments.length !== normalized.moments.length ||
-    !verified.moments.every(
-      (m, idx) =>
-        m.title === normalized.moments[idx].title &&
-        m.description === normalized.moments[idx].description &&
-        m.date === normalized.moments[idx].date &&
-        m.image === normalized.moments[idx].image
-    )
-  ) {
-    throw new Error('Saved story verification failed in localStorage. Please check browser storage permissions.');
-  }
-
-  return normalized;
-}
-
-function loadInitialStory(): { story: Story; isDemo: boolean; hasSavedStory: boolean } {
+function loadInitialLocalState(): { story: Story; isDemo: boolean; hasSavedStory: boolean } {
   const saved = readSavedStoryFromStorage();
   if (saved) {
     return { story: saved, isDemo: false, hasSavedStory: true };
@@ -418,88 +124,241 @@ function loadInitialStory(): { story: Story; isDemo: boolean; hasSavedStory: boo
   return { story: DEMO_STORY, isDemo: true, hasSavedStory: false };
 }
 
-function PhotoSurface({
-  src,
-  alt,
-  className = '',
-  eager = false,
-  fallbackText,
-  children,
-}: {
-  src: string;
-  alt: string;
-  className?: string;
-  eager?: boolean;
-  fallbackText?: string;
-  children?: ReactNode;
-}) {
-  const [failedSrc, setFailedSrc] = useState<string>('');
-  const hasPhoto = Boolean(src) && failedSrc !== src;
-
-  return (
-    <div className={`${className} ${hasPhoto ? 'has-photo' : 'photo-empty'}`.trim()}>
-      {hasPhoto ? (
-        <img
-          src={src}
-          alt={alt}
-          className="photo-img"
-          loading={eager ? 'eager' : 'lazy'}
-          decoding="async"
-          onError={() => setFailedSrc(src)}
-        />
-      ) : (
-        <div className="photo-fallback" aria-hidden="true">
-          {src ? <ImageOff size={18} strokeWidth={1.5} /> : <Camera size={18} strokeWidth={1.5} />}
-          {fallbackText && <span>{fallbackText}</span>}
-        </div>
-      )}
-      {children}
-    </div>
-  );
+function parseRoutePath(pathname: string): { shareSlug: string; inviteToken: string } {
+  const shareMatch = /^\/share\/([^/]+)\/?$/.exec(pathname);
+  if (shareMatch) {
+    return { shareSlug: decodeURIComponent(shareMatch[1]), inviteToken: '' };
+  }
+  const inviteMatch = /^\/invite\/([^/]+)\/?$/.exec(pathname);
+  if (inviteMatch) {
+    return { shareSlug: '', inviteToken: decodeURIComponent(inviteMatch[1]) };
+  }
+  return { shareSlug: '', inviteToken: '' };
 }
 
 function App() {
-  const initial = useMemo(() => loadInitialStory(), []);
-  const [story, setStory] = useState<Story>(initial.story);
-  const [isDemo, setIsDemo] = useState<boolean>(initial.isDemo);
-  const [hasSavedStory, setHasSavedStory] = useState<boolean>(initial.hasSavedStory);
+  const [route, setRoute] = useState(() => parseRoutePath(window.location.pathname));
+
+  useEffect(() => {
+    const onPopState = () => setRoute(parseRoutePath(window.location.pathname));
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  if (route.shareSlug) {
+    return (
+      <ShareView
+        slug={route.shareSlug}
+        onGoHome={() => {
+          window.history.pushState({}, '', '/');
+          setRoute({ shareSlug: '', inviteToken: '' });
+        }}
+      />
+    );
+  }
+
+  return (
+    <MainApp
+      initialInviteToken={route.inviteToken}
+      onConsumeInviteToken={() => {
+        if (window.location.pathname.startsWith('/invite/')) {
+          window.history.replaceState({}, '', '/');
+        }
+        setRoute((prev) => ({ ...prev, inviteToken: '' }));
+      }}
+    />
+  );
+}
+
+function MainApp({
+  initialInviteToken,
+  onConsumeInviteToken,
+}: {
+  initialInviteToken: string;
+  onConsumeInviteToken: () => void;
+}) {
+  const initialLocal = useMemo(() => loadInitialLocalState(), []);
+
+  // Local / Demo state
+  const [story, setStory] = useState<Story>(initialLocal.story);
+  const [isDemo, setIsDemo] = useState<boolean>(initialLocal.isDemo);
+  const [hasSavedStory, setHasSavedStory] = useState<boolean>(initialLocal.hasSavedStory);
+  const [localPhotoUrls, setLocalPhotoUrls] = useState<Record<string, string>>({});
+  const localPhotoUrlsRef = useRef<Record<string, string>>({});
+
+  // Supabase Auth & Cloud state
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(!isSupabaseConfigured);
+  const [profile, setProfile] = useState<ProfileRow | null>(null);
+  const [planLimits, setPlanLimits] = useState<Record<PlanTier, PlanLimitRow> | null>(null);
+  const [cloudBundles, setCloudBundles] = useState<CloudYearbookBundle[]>([]);
+  const [activeYearbookId, setActiveYearbookId] = useState<string>('');
+  const [cloudSignedUrls, setCloudSignedUrls] = useState<Record<string, string>>({});
+  const [cloudLoading, setCloudLoading] = useState<boolean>(false);
+
+  // Migration state
+  const [pendingLocalDraft, setPendingLocalDraft] = useState<Story | null>(null);
+  const [importingLocal, setImportingLocal] = useState<boolean>(false);
+  const [migrationDismissed, setMigrationDismissed] = useState<boolean>(false);
+
+  // Modals & UI state
+  const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(null);
+  const [groupsOpen, setGroupsOpen] = useState<boolean>(false);
+  const [newYearbookOpen, setNewYearbookOpen] = useState<boolean>(false);
+  const [newYbTitle, setNewYbTitle] = useState<string>('');
+  const [newYbYear, setNewYbYear] = useState<string>('2026');
+  const [newYbScope, setNewYbScope] = useState<MomentScope>('yearly');
+  const [newYbSubtitle, setNewYbSubtitle] = useState<string>('');
+  const [creatingYb, setCreatingYb] = useState<boolean>(false);
+  const [confirmDeleteYb, setConfirmDeleteYb] = useState<boolean>(false);
+
   const [slide, setSlide] = useState(0);
   const [editorOpen, setEditorOpen] = useState(false);
   const [seedOnOpen, setSeedOnOpen] = useState(false);
   const [shareLabel, setShareLabel] = useState('Share story');
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [photoUrls, setPhotoUrls] = useState<Record<string, string>>({});
   const [saveNotice, setSaveNotice] = useState<string>('');
   const [storageWarning, setStorageWarning] = useState<string>('');
-  const photoUrlsRef = useRef<Record<string, string>>({});
   const noticeTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    photoUrlsRef.current = photoUrls;
-  }, [photoUrls]);
+    localPhotoUrlsRef.current = localPhotoUrls;
+  }, [localPhotoUrls]);
 
+  // Load local IndexedDB photos when signed out (or for fallback mode)
   useEffect(() => {
     let cancelled = false;
-    loadPhotos()
+    loadLocalPhotos()
       .then((urls) => {
         if (cancelled) {
           Object.values(urls).forEach(URL.revokeObjectURL);
           return;
         }
-        setPhotoUrls(urls);
+        setLocalPhotoUrls(urls);
       })
       .catch(() => {
-        if (!cancelled) {
-          setPhotoUrls({});
-          setStorageWarning('Browser photo storage (IndexedDB) could not be read. Uploaded photos may not appear.');
-        }
+        if (!cancelled) setLocalPhotoUrls({});
       });
     return () => {
       cancelled = true;
-      Object.values(photoUrlsRef.current).forEach(URL.revokeObjectURL);
+      Object.values(localPhotoUrlsRef.current).forEach(URL.revokeObjectURL);
       if (noticeTimerRef.current !== undefined) {
         window.clearTimeout(noticeTimerRef.current);
       }
+    };
+  }, []);
+
+  const showSaveNotice = (message: string) => {
+    setSaveNotice(message);
+    if (noticeTimerRef.current !== undefined) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      setSaveNotice('');
+    }, 5500);
+  };
+
+  const loadCloudDataForUser = async (user: User, preferYearbookId?: string) => {
+    setCloudLoading(true);
+    setStorageWarning('');
+    try {
+      const [{ profile: prof, planLimits: limits }, { bundles, signedUrls }] = await Promise.all([
+        fetchProfileAndLimits(user.id),
+        fetchUserYearbooks(user.id),
+      ]);
+      setProfile(prof);
+      setPlanLimits(limits);
+      setCloudBundles(bundles);
+      setCloudSignedUrls(signedUrls);
+
+      const savedLocal = readSavedStoryFromStorage();
+      setPendingLocalDraft(savedLocal);
+
+      if (bundles.length > 0) {
+        const chosen =
+          (preferYearbookId && bundles.find((b) => b.yearbook.id === preferYearbookId)) ||
+          bundles[0];
+        setActiveYearbookId(chosen.yearbook.id);
+        setStory(bundleToStory(chosen));
+        setIsDemo(false);
+        setHasSavedStory(true);
+      } else {
+        setActiveYearbookId('');
+        setStory(createBlankStory());
+        setIsDemo(false);
+        setHasSavedStory(false);
+      }
+    } catch (err) {
+      setStorageWarning(formatCloudError(err));
+    } finally {
+      setCloudLoading(false);
+    }
+  };
+
+  // Subscribe to Supabase Auth session
+  useEffect(() => {
+    if (!supabase) {
+      setAuthReady(true);
+      return;
+    }
+
+    let mounted = true;
+
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!mounted) return;
+        const user = data.session?.user ?? null;
+        setAuthUser(user);
+        setAuthReady(true);
+        if (user) {
+          void loadCloudDataForUser(user);
+          if (initialInviteToken) {
+            setGroupsOpen(true);
+          }
+        }
+      })
+      .catch(() => {
+        if (mounted) setAuthReady(true);
+      });
+
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!mounted) return;
+      const nextUser = session?.user ?? null;
+      setAuthUser(nextUser);
+
+      if (event === 'SIGNED_OUT' || !nextUser) {
+        // Strictly clear all authenticated state & signed URLs from memory on logout.
+        setProfile(null);
+        setPlanLimits(null);
+        setCloudBundles([]);
+        setActiveYearbookId('');
+        setCloudSignedUrls({});
+        setPendingLocalDraft(null);
+        setMigrationDismissed(false);
+        setGroupsOpen(false);
+        setEditorOpen(false);
+        setIsFullscreen(false);
+        setNewYearbookOpen(false);
+
+        const local = loadInitialLocalState();
+        setStory(local.story);
+        setIsDemo(local.isDemo);
+        setHasSavedStory(local.hasSavedStory);
+        return;
+      }
+
+      if (event === 'SIGNED_IN') {
+        void loadCloudDataForUser(nextUser);
+        if (initialInviteToken) {
+          setGroupsOpen(true);
+        }
+      }
+    });
+
+    return () => {
+      mounted = false;
+      sub.subscription.unsubscribe();
     };
   }, []);
 
@@ -512,31 +371,27 @@ function App() {
     setSlide((prev) => (prev >= story.moments.length ? story.moments.length - 1 : prev));
   }, [story.moments.length]);
 
-  const showSaveNotice = (message: string) => {
-    setSaveNotice(message);
-    if (noticeTimerRef.current !== undefined) {
-      window.clearTimeout(noticeTimerRef.current);
-    }
-    noticeTimerRef.current = window.setTimeout(() => {
-      setSaveNotice('');
-    }, 5000);
-  };
+  const activeBundle = useMemo(
+    () => cloudBundles.find((b) => b.yearbook.id === activeYearbookId) ?? null,
+    [cloudBundles, activeYearbookId]
+  );
 
+  const activePhotoUrls = authUser && !isDemo ? cloudSignedUrls : localPhotoUrls;
   const safeSlide = story.moments.length > 0 ? slide % story.moments.length : 0;
   const current = story.moments[safeSlide];
-  const imageUrl = (moment?: Moment) => (moment ? resolveImageUrl(moment.image, photoUrls) : '');
+  const imageUrl = (moment?: Moment) => (moment ? resolveImageUrl(moment.image, activePhotoUrls) : '');
 
   const heroMoment = useMemo(() => {
     if (story.moments.length === 0) return undefined;
     const preferred = story.moments[1];
     if (preferred && imageUrl(preferred)) return preferred;
     return story.moments.find((m) => Boolean(imageUrl(m))) ?? story.moments[0];
-  }, [story.moments, photoUrls]);
+  }, [story.moments, activePhotoUrls]);
 
   const heroPhotoUrl = imageUrl(heroMoment);
   const momentsWithPhotos = useMemo(
     () => story.moments.map((m, idx) => ({ moment: m, index: idx, url: imageUrl(m) })).filter((entry) => Boolean(entry.url)),
-    [story.moments, photoUrls]
+    [story.moments, activePhotoUrls]
   );
 
   const changeSlide = (n: number) => {
@@ -551,7 +406,13 @@ function App() {
     setEditorOpen(true);
   };
 
-  const startBlankJournal = () => {
+  const handleSignOut = async () => {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+    showSaveNotice('Signed out. Private session and signed photo URLs cleared.');
+  };
+
+  const startBlankLocalJournal = () => {
     const blank = saveStoryToStorage(createBlankStory());
     setIsDemo(false);
     setHasSavedStory(true);
@@ -561,9 +422,9 @@ function App() {
     showSaveNotice('Started a blank journal saved in this browser.');
   };
 
-  // Non-destructive demo preview: never deletes or overwrites saved localStorage/IndexedDB data.
+  // Non-destructive demo preview for both local and signed-in users.
   const previewDemoJournal = () => {
-    const savedExists = Boolean(readSavedStoryFromStorage());
+    const savedExists = authUser ? cloudBundles.length > 0 : Boolean(readSavedStoryFromStorage());
     setHasSavedStory(savedExists);
     setStory(DEMO_STORY);
     setIsDemo(true);
@@ -572,6 +433,27 @@ function App() {
   };
 
   const restoreSavedJournal = () => {
+    if (authUser) {
+      if (activeBundle) {
+        setStory(bundleToStory(activeBundle));
+        setIsDemo(false);
+        setHasSavedStory(true);
+      } else if (cloudBundles.length > 0) {
+        setActiveYearbookId(cloudBundles[0].yearbook.id);
+        setStory(bundleToStory(cloudBundles[0]));
+        setIsDemo(false);
+        setHasSavedStory(true);
+      } else {
+        setStory(createBlankStory());
+        setIsDemo(false);
+        setHasSavedStory(false);
+      }
+      setSlide(0);
+      setIsFullscreen(false);
+      setStorageWarning('');
+      return;
+    }
+
     const saved = readSavedStoryFromStorage();
     if (!saved) {
       setHasSavedStory(false);
@@ -586,18 +468,105 @@ function App() {
     setStorageWarning('');
   };
 
+  const handleSelectYearbook = (ybId: string) => {
+    const found = cloudBundles.find((b) => b.yearbook.id === ybId);
+    if (!found) return;
+    setActiveYearbookId(found.yearbook.id);
+    setStory(bundleToStory(found));
+    setIsDemo(false);
+    setConfirmDeleteYb(false);
+    setSlide(0);
+  };
+
+  const handleCreateNewYearbook = async () => {
+    if (!authUser) return;
+    setCreatingYb(true);
+    setStorageWarning('');
+    try {
+      const created = await createCloudYearbook(authUser.id, {
+        title: newYbTitle.trim() || `${newYbYear} Moments`,
+        subtitle: newYbSubtitle.trim() || 'A collection of chapters worth keeping.',
+        year: Number.parseInt(newYbYear, 10) || 2026,
+        scope: newYbScope,
+      });
+      setNewYearbookOpen(false);
+      setNewYbTitle('');
+      setNewYbSubtitle('');
+      await loadCloudDataForUser(authUser, created.id);
+      showSaveNotice(`Created ${created.scope === 'short_term' ? 'short-term' : 'yearly'} yearbook "${created.title}".`);
+    } catch (err) {
+      setStorageWarning(formatCloudError(err));
+    } finally {
+      setCreatingYb(false);
+    }
+  };
+
+  const handleDeleteActiveYearbook = async () => {
+    if (!authUser || !activeBundle) return;
+    setStorageWarning('');
+    try {
+      await deleteCloudYearbook(activeBundle.yearbook.id, activeBundle.photos);
+      setConfirmDeleteYb(false);
+      await loadCloudDataForUser(authUser);
+      showSaveNotice(`Deleted "${activeBundle.yearbook.title}" and freed its storage.`);
+    } catch (err) {
+      setStorageWarning(formatCloudError(err));
+    }
+  };
+
+  const handleImportLocalToCloud = async () => {
+    if (!authUser || !pendingLocalDraft) return;
+    setImportingLocal(true);
+    setStorageWarning('');
+    try {
+      const createdId = await importLocalStoryToCloud(authUser.id, pendingLocalDraft);
+      setPendingLocalDraft(null);
+      await loadCloudDataForUser(authUser, createdId);
+      showSaveNotice('Imported your browser story and photos into Supabase!');
+    } catch (err) {
+      setStorageWarning(formatCloudError(err, 'upload'));
+    } finally {
+      setImportingLocal(false);
+    }
+  };
+
+  const handleTogglePublicYearbook = async (nextPublic: boolean) => {
+    if (!authUser || !activeBundle) return;
+    setStorageWarning('');
+    try {
+      const updated = await toggleYearbookPublicShare(authUser.id, activeBundle.yearbook, nextPublic);
+      setCloudBundles((prev) =>
+        prev.map((b) => (b.yearbook.id === updated.id ? { ...b, yearbook: updated } : b))
+      );
+      setStory((prev) => ({
+        ...prev,
+        isPublic: updated.is_public,
+        shareSlug: updated.share_slug ?? undefined,
+      }));
+      showSaveNotice(
+        updated.is_public && updated.share_slug
+          ? `Public link enabled: /share/${updated.share_slug}`
+          : 'Yearbook set back to private.'
+      );
+    } catch (err) {
+      setStorageWarning(formatCloudError(err));
+    }
+  };
+
   const share = async () => {
+    const shareTargetUrl =
+      story.isPublic && story.shareSlug ? `${window.location.origin}/share/${story.shareSlug}` : location.href;
     const text = `${story.name}'s ${story.year} Wrapped — ${story.tagline}`;
     if (navigator.share) {
       try {
-        await navigator.share({ title: `My ${story.year} Wrapped`, text, url: location.href });
+        await navigator.share({ title: `My ${story.year} Wrapped`, text, url: shareTargetUrl });
         return;
       } catch (error) {
         if (error instanceof DOMException && error.name === 'AbortError') return;
       }
     }
     try {
-      await navigator.clipboard.writeText(`${text}\n${location.href}`);
+      await navigator.clipboard.writeText(`${text}\n${shareTargetUrl}`);
       setShareLabel('Copied!');
       window.setTimeout(() => setShareLabel('Share story'), 1800);
     } catch {
@@ -644,6 +613,9 @@ function App() {
       </>
     );
 
+  const activePlanLimit = profile && planLimits ? planLimits[profile.plan] : null;
+  const allUserChapters = useMemo(() => cloudBundles.flatMap((b) => b.chapters), [cloudBundles]);
+
   return (
     <main className="min-h-screen overflow-hidden">
       <nav className="site-nav page-pad" aria-label="Main navigation">
@@ -664,8 +636,51 @@ function App() {
           <button onClick={() => openEditor(false)} className="edit-link" type="button">
             <Pencil size={14} /> Edit story
           </button>
+
+          {isSupabaseConfigured && authReady && !authUser && (
+            <div className="nav-auth-group">
+              <button type="button" className="nav-auth-btn" onClick={() => setAuthModalMode('login')}>
+                <LogIn size={13} /> Log in
+              </button>
+              <button type="button" className="nav-auth-btn nav-auth-signup" onClick={() => setAuthModalMode('signup')}>
+                <UserPlus size={13} /> Sign up
+              </button>
+            </div>
+          )}
+
+          {isSupabaseConfigured && authUser && (
+            <div className="nav-auth-group">
+              {profile && activePlanLimit && (
+                <span className="plan-pill" title="Current plan & storage usage">
+                  <Cloud size={12} /> {describePlanSummary(profile, planLimits!)}
+                </span>
+              )}
+              <button type="button" className="nav-auth-btn" onClick={() => setGroupsOpen(true)}>
+                <Users size={13} /> Groups
+              </button>
+              <button type="button" className="nav-auth-btn" onClick={() => void handleSignOut()}>
+                <LogOut size={13} /> Log out
+              </button>
+            </div>
+          )}
         </div>
+
         <div className="nav-mobile-actions">
+          {isSupabaseConfigured && authReady && !authUser && (
+            <button type="button" className="mobile-edit-pill" onClick={() => setAuthModalMode('login')}>
+              <LogIn size={12} /> Log in
+            </button>
+          )}
+          {isSupabaseConfigured && authUser && (
+            <>
+              <button type="button" className="mobile-edit-pill" onClick={() => setGroupsOpen(true)}>
+                <Users size={12} /> Groups
+              </button>
+              <button type="button" className="mobile-edit-pill" onClick={() => void handleSignOut()}>
+                <LogOut size={12} />
+              </button>
+            </>
+          )}
           <button onClick={() => openEditor(false)} className="mobile-edit-pill" type="button">
             <Pencil size={12} /> Edit
           </button>
@@ -680,6 +695,47 @@ function App() {
         </div>
       </nav>
 
+      {!isSupabaseConfigured && (
+        <aside className="status-banner status-banner-warn page-pad" role="status">
+          <span>
+            Cloud sync is offline: set <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_ANON_KEY</code> to
+            enable Supabase Auth, PostgreSQL &amp; Storage. Running in demo/local browser mode.
+          </span>
+        </aside>
+      )}
+
+      {authUser && pendingLocalDraft && !migrationDismissed && (
+        <aside className="migration-banner page-pad" aria-label="Import saved browser story">
+          <div className="demo-banner-copy">
+            <span className="demo-badge">
+              <Cloud size={11} /> LOCAL DRAFT FOUND
+            </span>
+            <p>
+              Import your saved browser story (<strong>{pendingLocalDraft.name}</strong> ·{' '}
+              {pendingLocalDraft.moments.length} chapters) into your Supabase account?
+            </p>
+          </div>
+          <div className="demo-banner-actions">
+            <button
+              type="button"
+              className="demo-btn demo-btn-primary"
+              disabled={importingLocal}
+              onClick={() => void handleImportLocalToCloud()}
+            >
+              <Upload size={13} /> {importingLocal ? 'Importing...' : 'Import saved browser story'}
+            </button>
+            <button
+              type="button"
+              className="demo-btn demo-btn-ghost"
+              disabled={importingLocal}
+              onClick={() => setMigrationDismissed(true)}
+            >
+              Later
+            </button>
+          </div>
+        </aside>
+      )}
+
       {isDemo && (
         <aside className="demo-banner page-pad" aria-label="Demo journal notice">
           <div className="demo-banner-copy">
@@ -690,12 +746,14 @@ function App() {
               {hasSavedStory ? (
                 <>
                   Previewing sample story for <strong>{story.name}</strong>. Your personal saved journal is safely
-                  preserved in this browser.
+                  preserved.
                 </>
               ) : (
                 <>
-                  Previewing sample story &amp; fictional chapters for <strong>{story.name}</strong>. Your edits stay
-                  privately in this browser.
+                  Previewing sample story &amp; fictional chapters for <strong>{story.name}</strong>.{' '}
+                  {authUser
+                    ? 'Create your own yearbook or import a browser draft.'
+                    : 'Your local edits stay in this browser, or sign up to sync with Supabase.'}
                 </>
               )}
             </p>
@@ -710,41 +768,169 @@ function App() {
                 <button type="button" className="demo-btn demo-btn-primary" onClick={() => openEditor(false)}>
                   <Pencil size={13} /> Customize story
                 </button>
-                <button
-                  type="button"
-                  className="demo-btn demo-btn-ghost"
-                  onClick={() => {
-                    try {
-                      startBlankJournal();
-                    } catch (err) {
-                      setStorageWarning(err instanceof Error ? err.message : 'Could not initialize blank journal.');
-                    }
-                  }}
-                >
-                  <FilePlus2 size={13} /> Start blank journal
-                </button>
+                {!authUser && (
+                  <button
+                    type="button"
+                    className="demo-btn demo-btn-ghost"
+                    onClick={() => {
+                      try {
+                        startBlankLocalJournal();
+                      } catch (err) {
+                        setStorageWarning(err instanceof Error ? err.message : 'Could not initialize blank journal.');
+                      }
+                    }}
+                  >
+                    <FilePlus2 size={13} /> Start blank journal
+                  </button>
+                )}
               </>
             )}
           </div>
         </aside>
       )}
 
-      {(saveNotice || storageWarning) && (
+      {authUser && !isDemo && (
+        <section className="cloud-bar page-pad" aria-label="Cloud yearbook switcher">
+          <div className="cloud-bar-left">
+            <span className="cloud-user-chip">
+              <Cloud size={13} /> {profile?.display_name || authUser.email}
+            </span>
+            {profile && activePlanLimit && (
+              <div className="quota-meter" title="Storage used vs plan limit">
+                <span>
+                  {profile.plan.toUpperCase()} · {formatBytes(profile.storage_used_bytes)} /{' '}
+                  {formatBytes(activePlanLimit.storage_limit_bytes)}
+                </span>
+                <div className="quota-track">
+                  <div
+                    className="quota-fill"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round((profile.storage_used_bytes / Math.max(1, activePlanLimit.storage_limit_bytes)) * 100)
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="cloud-bar-right">
+            {cloudBundles.length > 0 && (
+              <select
+                className="cloud-select"
+                aria-label="Select yearbook"
+                value={activeYearbookId}
+                onChange={(e) => handleSelectYearbook(e.target.value)}
+              >
+                {cloudBundles.map((b) => (
+                  <option key={b.yearbook.id} value={b.yearbook.id}>
+                    {b.yearbook.title} ({b.yearbook.year} · {b.yearbook.scope === 'short_term' ? 'Short-term' : 'Yearly'})
+                  </option>
+                ))}
+              </select>
+            )}
+            <button type="button" className="demo-btn demo-btn-ghost" onClick={() => setNewYearbookOpen((v) => !v)}>
+              <Plus size={13} /> New yearbook
+            </button>
+            {activeBundle && (
+              confirmDeleteYb ? (
+                <>
+                  <button
+                    type="button"
+                    className="demo-btn demo-btn-danger"
+                    onClick={() => void handleDeleteActiveYearbook()}
+                  >
+                    Confirm delete
+                  </button>
+                  <button
+                    type="button"
+                    className="demo-btn demo-btn-ghost"
+                    onClick={() => setConfirmDeleteYb(false)}
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="demo-btn demo-btn-ghost"
+                  onClick={() => setConfirmDeleteYb(true)}
+                  title="Delete current yearbook"
+                >
+                  <Trash2 size={13} />
+                </button>
+              )
+            )}
+          </div>
+        </section>
+      )}
+
+      {authUser && newYearbookOpen && (
+        <section className="new-yb-drawer page-pad">
+          <input
+            type="text"
+            placeholder="Yearbook title (e.g. Goa Trip or 2026)"
+            value={newYbTitle}
+            onChange={(e) => setNewYbTitle(e.target.value)}
+          />
+          <input
+            type="text"
+            placeholder="Year (e.g. 2026)"
+            value={newYbYear}
+            onChange={(e) => setNewYbYear(e.target.value)}
+            style={{ maxWidth: 100 }}
+          />
+          <select
+            aria-label="Yearbook scope"
+            value={newYbScope}
+            onChange={(e) => setNewYbScope(e.target.value as MomentScope)}
+          >
+            {MOMENT_SCOPES.map((s) => (
+              <option key={s.value} value={s.value}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            placeholder="Opening line"
+            value={newYbSubtitle}
+            onChange={(e) => setNewYbSubtitle(e.target.value)}
+          />
+          <button
+            type="button"
+            className="demo-btn demo-btn-primary"
+            disabled={creatingYb}
+            onClick={() => void handleCreateNewYearbook()}
+          >
+            {creatingYb ? 'Creating...' : 'Create'}
+          </button>
+          <button type="button" className="demo-btn demo-btn-ghost" onClick={() => setNewYearbookOpen(false)}>
+            Cancel
+          </button>
+        </section>
+      )}
+
+      {(saveNotice || storageWarning || cloudLoading) && (
         <div
           className={`status-banner page-pad ${storageWarning ? 'status-banner-error' : 'status-banner-ok'}`}
           role="status"
         >
-          <span>{storageWarning || saveNotice}</span>
-          <button
-            type="button"
-            aria-label="Dismiss message"
-            onClick={() => {
-              setSaveNotice('');
-              setStorageWarning('');
-            }}
-          >
-            <X size={14} />
-          </button>
+          <span>{storageWarning || (cloudLoading ? 'Syncing your Supabase yearbook...' : saveNotice)}</span>
+          {!cloudLoading && (
+            <button
+              type="button"
+              aria-label="Dismiss message"
+              onClick={() => {
+                setSaveNotice('');
+                setStorageWarning('');
+              }}
+            >
+              <X size={14} />
+            </button>
+          )}
         </div>
       )}
 
@@ -756,8 +942,9 @@ function App() {
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.15 }}
           >
-            <span className="live-dot" /> A PERSONAL YEAR IN REVIEW <span className="eyebrow-divider">/</span>{' '}
-            {story.year}
+            <span className="live-dot" />{' '}
+            {story.scope === 'short_term' ? 'A SHORT-TERM COLLECTION' : 'A PERSONAL YEAR IN REVIEW'}{' '}
+            <span className="eyebrow-divider">/</span> {story.year}
           </motion.div>
           <motion.h1
             initial={{ opacity: 0, y: 20 }}
@@ -788,6 +975,18 @@ function App() {
               <Pencil size={14} /> {chapterCount === 0 ? 'Add your first chapter' : 'Make it yours'}
             </button>
           </motion.div>
+
+          {authUser && !isDemo && activeBundle && (
+            <div className="hero-share-inline">
+              <ShareControls
+                title={story.name}
+                isPublic={Boolean(activeBundle.yearbook.is_public)}
+                shareSlug={activeBundle.yearbook.share_slug ?? undefined}
+                onTogglePublic={(next) => void handleTogglePublicYearbook(next)}
+              />
+            </div>
+          )}
+
           <motion.div
             className="hero-footnote"
             initial={{ opacity: 0 }}
@@ -962,6 +1161,11 @@ function App() {
                     {moment.title || 'Untitled chapter'}
                     <ArrowUpRight size={15} />
                   </div>
+                  {moment.locationName && (
+                    <div className="memory-location">
+                      <MapPin size={10} /> {moment.locationName}
+                    </div>
+                  )}
                   <p>{moment.description || 'Tap to view this chapter or open the editor to add your memory.'}</p>
                   <span className="memory-line" />
                 </motion.button>
@@ -975,7 +1179,9 @@ function App() {
             </div>
             <h3>Your journal is ready for its first chapter.</h3>
             <p>
-              Add a title, a date, a short memory, and a photograph—everything stays saved right in your browser.
+              {authUser
+                ? 'Add a title, category, date, location, story, and photograph—saved privately in Supabase.'
+                : 'Add a title, a date, a short memory, and a photograph—saved right in your browser.'}
             </p>
             <div className="empty-chapters-actions">
               <button type="button" className="button button-light" onClick={() => openEditor(true)}>
@@ -1076,7 +1282,7 @@ function App() {
               </div>
               <AnimatePresence mode="wait">
                 <motion.article
-                  key={`${safeSlide}-${current.id || current.title}`}
+                  key={`${isDemo ? 'demo' : 'user'}-${safeSlide}-${current.id || ''}-${current.title}`}
                   className="slide-card"
                   initial={{ opacity: 0, x: 24 }}
                   animate={{ opacity: 1, x: 0 }}
@@ -1098,6 +1304,11 @@ function App() {
                         CHAPTER {pad2(safeSlide + 1)} <i>✳</i>
                       </span>
                       <h3>{current.title || 'Untitled chapter'}</h3>
+                      {current.locationName && (
+                        <div className="slide-location">
+                          <MapPin size={11} /> {current.locationName}
+                        </div>
+                      )}
                       <p>{current.description || 'Open the story editor to add a note for this chapter.'}</p>
                     </div>
                     <div className="slide-controls">
@@ -1192,28 +1403,58 @@ function App() {
       </footer>
 
       <AnimatePresence>
+        {authModalMode && (
+          <AuthModal
+            initialMode={authModalMode}
+            onClose={() => setAuthModalMode(null)}
+            onSuccess={(msg) => {
+              setAuthModalMode(null);
+              showSaveNotice(msg);
+            }}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {groupsOpen && authUser && profile && activePlanLimit && (
+          <GroupsModal
+            userId={authUser.id}
+            profile={profile}
+            planLimit={activePlanLimit}
+            userChapters={allUserChapters}
+            initialInviteToken={initialInviteToken}
+            onClose={() => setGroupsOpen(false)}
+            onConsumeInviteToken={onConsumeInviteToken}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
         {editorOpen && (
           <Editor
             story={story}
             isDemo={isDemo}
+            isCloud={Boolean(authUser)}
             hasSavedStory={hasSavedStory}
-            photoUrls={photoUrls}
+            photoUrls={activePhotoUrls}
+            profile={profile}
+            planLimits={planLimits}
             seedChapterIfEmpty={seedOnOpen}
             onClose={() => setEditorOpen(false)}
             onRestoreSaved={() => {
               restoreSavedJournal();
               setEditorOpen(false);
             }}
-            onSave={async (next, removedPhotoIds) => {
+            onSaveLocal={async (next, removedLocalIds) => {
               const normalizedDraft: Story = {
                 ...next,
                 moments: normalizeMoments(next.moments),
               };
               const requiredUploadedIds = normalizedDraft.moments
                 .map((m) => m.image)
-                .filter(isUploadedPhotoId);
+                .filter(isLocalUploadedPhotoId);
 
-              const missingIds = await verifyPhotosInDb(requiredUploadedIds);
+              const missingIds = await verifyLocalPhotosInDb(requiredUploadedIds);
               if (missingIds.length > 0) {
                 throw new Error(
                   'One or more uploaded photographs could not be verified in IndexedDB. Please re-select the photo and save again.'
@@ -1221,16 +1462,15 @@ function App() {
               }
 
               const persisted = saveStoryToStorage(normalizedDraft);
-
-              for (const id of removedPhotoIds) {
+              for (const id of removedLocalIds) {
                 if (!requiredUploadedIds.includes(id)) {
-                  await removePhoto(id).catch(() => {});
+                  await removeLocalPhoto(id).catch(() => {});
                 }
               }
-              if (removedPhotoIds.length > 0) {
-                setPhotoUrls((prev) => {
+              if (removedLocalIds.length > 0) {
+                setLocalPhotoUrls((prev) => {
                   const copy = { ...prev };
-                  for (const id of removedPhotoIds) {
+                  for (const id of removedLocalIds) {
                     if (!requiredUploadedIds.includes(id)) {
                       if (copy[id]) URL.revokeObjectURL(copy[id]);
                       delete copy[id];
@@ -1253,14 +1493,35 @@ function App() {
                   : `Saved ${persisted.moments.length} ${persisted.moments.length === 1 ? 'chapter' : 'chapters'} to this browser.`
               );
             }}
+            onSaveCloud={async (next, pendingUploads, removedCloudPhotoIds) => {
+              if (!authUser) throw new Error('Please log in to save to Supabase.');
+              const targetBundle = isDemo ? null : activeBundle;
+              const { bundle } = await saveCloudYearbook({
+                userId: authUser.id,
+                draft: next,
+                existingBundle: targetBundle,
+                pendingUploads,
+                removedPhotoIds: removedCloudPhotoIds,
+              });
+
+              await loadCloudDataForUser(authUser, bundle.yearbook.id);
+              setEditorOpen(false);
+              showSaveNotice(`Saved "${bundle.yearbook.title}" (${bundle.chapters.length} chapters) to Supabase.`);
+            }}
             onStartBlank={async () => {
-              const oldIds = story.moments.map((m) => m.image).filter(isUploadedPhotoId);
-              startBlankJournal();
+              if (authUser) {
+                const blank = createBlankStory();
+                setStory(blank);
+                setEditorOpen(false);
+                return;
+              }
+              const oldIds = story.moments.map((m) => m.image).filter(isLocalUploadedPhotoId);
+              startBlankLocalJournal();
               for (const id of oldIds) {
-                await removePhoto(id).catch(() => {});
+                await removeLocalPhoto(id).catch(() => {});
               }
               if (oldIds.length > 0) {
-                setPhotoUrls((prev) => {
+                setLocalPhotoUrls((prev) => {
                   const copy = { ...prev };
                   for (const id of oldIds) {
                     if (copy[id]) URL.revokeObjectURL(copy[id]);
@@ -1275,19 +1536,19 @@ function App() {
               previewDemoJournal();
               setEditorOpen(false);
             }}
-            onPhoto={async (file) => {
+            onLocalPhoto={async (file) => {
               const id = crypto.randomUUID();
-              await savePhoto(id, file);
+              await saveLocalPhoto(id, file);
               const objectUrl = URL.createObjectURL(file);
-              setPhotoUrls((prev) => ({ ...prev, [id]: objectUrl }));
+              setLocalPhotoUrls((prev) => ({ ...prev, [id]: objectUrl }));
               return id;
             }}
-            onDiscardUnsavedPhotos={async (ids) => {
+            onDiscardUnsavedLocalPhotos={async (ids) => {
               for (const id of ids) {
-                await removePhoto(id).catch(() => {});
+                await removeLocalPhoto(id).catch(() => {});
               }
               if (ids.length > 0) {
-                setPhotoUrls((prev) => {
+                setLocalPhotoUrls((prev) => {
                   const copy = { ...prev };
                   for (const id of ids) {
                     if (copy[id]) URL.revokeObjectURL(copy[id]);
@@ -1330,6 +1591,7 @@ function App() {
               >
                 <span>
                   CHAPTER {pad2(safeSlide + 1)} · {formatMomentMeta(current)}
+                  {current.locationName ? ` · ${current.locationName.toUpperCase()}` : ''}
                 </span>
                 <h2>{current.title || 'Untitled chapter'}</h2>
               </PhotoSurface>
@@ -1355,50 +1617,50 @@ function App() {
   );
 }
 
-function GalleryThumb({ src, alt }: { src: string; alt: string }) {
-  const [broken, setBroken] = useState(false);
-  if (broken || !src) {
-    return (
-      <div className="gallery-fallback photo-empty" aria-label={alt}>
-        <ImageOff size={18} strokeWidth={1.5} />
-      </div>
-    );
-  }
-  return <img src={src} alt={alt} loading="lazy" decoding="async" onError={() => setBroken(true)} />;
-}
-
 function Editor({
   story,
   isDemo,
+  isCloud,
   hasSavedStory,
   photoUrls,
+  profile,
+  planLimits,
   seedChapterIfEmpty,
   onClose,
   onRestoreSaved,
-  onSave,
+  onSaveLocal,
+  onSaveCloud,
   onStartBlank,
   onPreviewDemo,
-  onPhoto,
-  onDiscardUnsavedPhotos,
+  onLocalPhoto,
+  onDiscardUnsavedLocalPhotos,
 }: {
   story: Story;
   isDemo: boolean;
+  isCloud: boolean;
   hasSavedStory: boolean;
   photoUrls: Record<string, string>;
+  profile: ProfileRow | null;
+  planLimits: Record<PlanTier, PlanLimitRow> | null;
   seedChapterIfEmpty: boolean;
   onClose: () => void;
   onRestoreSaved: () => void;
-  onSave: (story: Story, removedPhotoIds: string[]) => Promise<void>;
+  onSaveLocal: (story: Story, removedLocalIds: string[]) => Promise<void>;
+  onSaveCloud: (
+    story: Story,
+    pendingUploads: Record<string, PendingCloudUpload>,
+    removedCloudPhotoIds: string[]
+  ) => Promise<void>;
   onStartBlank: () => Promise<void>;
   onPreviewDemo: () => void;
-  onPhoto: (file: File) => Promise<string>;
-  onDiscardUnsavedPhotos: (ids: string[]) => Promise<void>;
+  onLocalPhoto: (file: File) => Promise<string>;
+  onDiscardUnsavedLocalPhotos: (ids: string[]) => Promise<void>;
 }) {
   const [draft, setDraft] = useState<Story>(() => {
     const copy = structuredClone(story);
     copy.moments = normalizeMoments(copy.moments);
     if (seedChapterIfEmpty && copy.moments.length === 0) {
-      copy.moments = [createEmptyChapter(0)];
+      copy.moments = [createEmptyChapter(0, copy.scope)];
     }
     return copy;
   });
@@ -1408,10 +1670,27 @@ function Editor({
   const [uploadingCount, setUploadingCount] = useState<number>(0);
   const [isSaving, setIsSaving] = useState(false);
   const [confirmBlank, setConfirmBlank] = useState(false);
-  const pendingDeleteRef = useRef<Set<string>>(new Set());
-  const newlyUploadedRef = useRef<Set<string>>(new Set());
 
-  const updateMoment = (index: number, key: keyof Moment, value: string) =>
+  // Local mode photo tracking
+  const pendingLocalDeleteRef = useRef<Set<string>>(new Set());
+  const newlyUploadedLocalRef = useRef<Set<string>>(new Set());
+
+  // Cloud mode photo tracking
+  const [pendingCloudUploads, setPendingCloudUploads] = useState<Record<string, PendingCloudUpload>>({});
+  const pendingCloudUploadsRef = useRef<Record<string, PendingCloudUpload>>({});
+  const removedCloudPhotoIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    pendingCloudUploadsRef.current = pendingCloudUploads;
+  }, [pendingCloudUploads]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(pendingCloudUploadsRef.current).forEach((item) => URL.revokeObjectURL(item.previewUrl));
+    };
+  }, []);
+
+  const updateMoment = <K extends keyof Moment>(index: number, key: K, value: Moment[K]) =>
     setDraft((prev) => ({
       ...prev,
       moments: prev.moments.map((item, i) => (i === index ? { ...item, [key]: value } : item)),
@@ -1425,20 +1704,45 @@ function Editor({
 
   const addChapter = () => {
     setDraft((prev) => {
-      const nextMoments = [...prev.moments, createEmptyChapter(prev.moments.length)];
+      const nextMoments = [...prev.moments, createEmptyChapter(prev.moments.length, prev.scope)];
       setOpenChapterIndex(nextMoments.length - 1);
       return { ...prev, moments: normalizeMoments(nextMoments) };
     });
   };
 
+  const moveChapter = (index: number, direction: -1 | 1) => {
+    const target = index + direction;
+    if (target < 0 || target >= draft.moments.length) return;
+    setDraft((prev) => {
+      const next = [...prev.moments];
+      const [moved] = next.splice(index, 1);
+      next.splice(target, 0, moved);
+      return { ...prev, moments: normalizeMoments(next) };
+    });
+    setOpenChapterIndex(target);
+  };
+
   const deleteChapter = (index: number) => {
     const target = draft.moments[index];
-    if (target?.image && isUploadedPhotoId(target.image)) {
-      if (newlyUploadedRef.current.has(target.image)) {
-        newlyUploadedRef.current.delete(target.image);
-        void onDiscardUnsavedPhotos([target.image]);
-      } else {
-        pendingDeleteRef.current.add(target.image);
+    if (target) {
+      if (isCloud) {
+        if (target.photoId) removedCloudPhotoIdsRef.current.add(target.photoId);
+        if (target.image.startsWith('pending:')) {
+          const entry = pendingCloudUploads[target.image];
+          if (entry) URL.revokeObjectURL(entry.previewUrl);
+          setPendingCloudUploads((prev) => {
+            const copy = { ...prev };
+            delete copy[target.image];
+            return copy;
+          });
+        }
+      } else if (target.image && isLocalUploadedPhotoId(target.image)) {
+        if (newlyUploadedLocalRef.current.has(target.image)) {
+          newlyUploadedLocalRef.current.delete(target.image);
+          void onDiscardUnsavedLocalPhotos([target.image]);
+        } else {
+          pendingLocalDeleteRef.current.add(target.image);
+        }
       }
     }
     setDraft((prev) => ({
@@ -1448,9 +1752,11 @@ function Editor({
   };
 
   const handleClose = async () => {
-    const unsavedIds = Array.from(newlyUploadedRef.current);
-    if (unsavedIds.length > 0) {
-      await onDiscardUnsavedPhotos(unsavedIds);
+    if (!isCloud) {
+      const unsavedIds = Array.from(newlyUploadedLocalRef.current);
+      if (unsavedIds.length > 0) {
+        await onDiscardUnsavedLocalPhotos(unsavedIds);
+      }
     }
     onClose();
   };
@@ -1460,9 +1766,13 @@ function Editor({
     setSaveError('');
     setIsSaving(true);
     try {
-      await onSave(draft, Array.from(pendingDeleteRef.current));
+      if (isCloud) {
+        await onSaveCloud(draft, pendingCloudUploads, Array.from(removedCloudPhotoIdsRef.current));
+      } else {
+        await onSaveLocal(draft, Array.from(pendingLocalDeleteRef.current));
+      }
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Could not save your story to browser storage.');
+      setSaveError(err instanceof Error ? err.message : 'Could not save your story.');
     } finally {
       setIsSaving(false);
     }
@@ -1480,6 +1790,8 @@ function Editor({
       setSaveError(err instanceof Error ? err.message : 'Could not reset to blank journal.');
     }
   };
+
+  const activeLimit = profile && planLimits ? planLimits[profile.plan] : null;
 
   return (
     <motion.div
@@ -1502,23 +1814,38 @@ function Editor({
         <div className="editor-header">
           <div>
             <div className="eyebrow">
-              <Pencil size={13} /> YOUR YEARBOOK {isDemo ? '· DEMO PREVIEW' : ''}
+              <Pencil size={13} /> YOUR YEARBOOK {isCloud ? '· SUPABASE CLOUD' : isDemo ? '· DEMO PREVIEW' : ''}
             </div>
             <h2>
               Make it <em>yours.</em>
             </h2>
-            <p>Your story and photographs stay right here in this browser.</p>
+            <p>
+              {isCloud
+                ? 'Synced privately to your Supabase account and storage bucket.'
+                : 'Your story and photographs stay right here in this browser.'}
+            </p>
           </div>
           <button type="button" className="icon-button" onClick={() => void handleClose()} aria-label="Close editor">
             <X size={18} />
           </button>
         </div>
 
+        {isCloud && profile && activeLimit && (
+          <div className="editor-quota-strip">
+            <span>
+              Plan: <strong>{profile.plan.toUpperCase()}</strong>
+            </span>
+            <span>
+              Storage: {formatBytes(profile.storage_used_bytes)} / {formatBytes(activeLimit.storage_limit_bytes)}
+            </span>
+          </div>
+        )}
+
         {isDemo && (
           <div className="editor-demo-strip">
             {hasSavedStory ? (
               <>
-                <span>You have a saved personal journal. Saving here will replace it with this edited demo.</span>
+                <span>You have a saved personal journal. Saving here will replace or create a new story.</span>
                 <button type="button" onClick={onRestoreSaved}>
                   Back to my story
                 </button>
@@ -1536,7 +1863,7 @@ function Editor({
 
         <div className="editor-fields">
           <label>
-            Your name
+            {isCloud ? 'Yearbook title / Your name' : 'Your name'}
             <input
               value={draft.name}
               onChange={(e) => setDraft({ ...draft, name: e.target.value })}
@@ -1547,6 +1874,21 @@ function Editor({
             Year
             <input value={draft.year} onChange={(e) => setDraft({ ...draft, year: e.target.value })} />
           </label>
+          {isCloud && (
+            <label className="field-wide">
+              Yearbook scope
+              <select
+                value={draft.scope}
+                onChange={(e) => setDraft({ ...draft, scope: e.target.value as MomentScope })}
+              >
+                {MOMENT_SCOPES.map((s) => (
+                  <option key={s.value} value={s.value}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label className="field-wide">
             Your opening line
             <textarea
@@ -1555,6 +1897,23 @@ function Editor({
               onChange={(e) => setDraft({ ...draft, tagline: e.target.value })}
             />
           </label>
+
+          {isCloud && (
+            <div className="field-wide">
+              <ShareControls
+                title={draft.name}
+                isPublic={Boolean(draft.isPublic)}
+                shareSlug={draft.shareSlug || generateShareSlug(`${draft.name}-${draft.year}`)}
+                onTogglePublic={(next) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    isPublic: next,
+                    shareSlug: prev.shareSlug || generateShareSlug(`${prev.name}-${prev.year}`),
+                  }))
+                }
+              />
+            </div>
+          )}
 
           <div className="editor-subhead">
             <span>THE LITTLE THINGS ADD UP</span>
@@ -1590,7 +1949,10 @@ function Editor({
 
           {draft.moments.map((item, i) => {
             const chapterNum = pad2(i + 1);
-            const previewUrl = resolveImageUrl(item.image, photoUrls);
+            const previewUrl = item.image.startsWith('pending:')
+              ? pendingCloudUploads[item.image]?.previewUrl ?? ''
+              : resolveImageUrl(item.image, photoUrls);
+
             return (
               <details
                 className="editor-moment"
@@ -1618,11 +1980,24 @@ function Editor({
                   </label>
                   <label>
                     Category
-                    <input
-                      value={item.type}
-                      onChange={(e) => updateMoment(i, 'type', e.target.value)}
-                      placeholder="e.g. TRAVEL, FAMILY"
-                    />
+                    <select
+                      value={item.category}
+                      onChange={(e) => {
+                        const cat = e.target.value as EventCategory;
+                        setDraft((prev) => ({
+                          ...prev,
+                          moments: prev.moments.map((m, idx) =>
+                            idx === i ? { ...m, category: cat, type: categoryLabel(cat) } : m
+                          ),
+                        }));
+                      }}
+                    >
+                      {EVENT_CATEGORIES.map((cat) => (
+                        <option key={cat.value} value={cat.value}>
+                          {cat.label}
+                        </option>
+                      ))}
+                    </select>
                   </label>
                   <label>
                     Chapter date
@@ -1630,6 +2005,27 @@ function Editor({
                       type="date"
                       value={item.date ?? `2026-${pad2((i % 12) + 1)}-01`}
                       onChange={(e) => updateMoment(i, 'date', e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    Scope
+                    <select
+                      value={item.scope}
+                      onChange={(e) => updateMoment(i, 'scope', e.target.value as MomentScope)}
+                    >
+                      {MOMENT_SCOPES.map((s) => (
+                        <option key={s.value} value={s.value}>
+                          {s.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field-wide">
+                    Location (optional)
+                    <input
+                      value={item.locationName ?? ''}
+                      onChange={(e) => updateMoment(i, 'locationName', e.target.value)}
+                      placeholder="e.g. Goa, Tokyo, Home"
                     />
                   </label>
                   <label className="field-wide">
@@ -1641,6 +2037,32 @@ function Editor({
                       placeholder="Write a few lines about what made this moment stay..."
                     />
                   </label>
+
+                  {isCloud && (
+                    <div className="field-wide">
+                      <ShareControls
+                        title={item.title || `Chapter ${chapterNum}`}
+                        isPublic={Boolean(item.isPublic)}
+                        shareSlug={item.shareSlug || generateShareSlug(item.title || `chapter-${chapterNum}`)}
+                        onTogglePublic={(next) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            moments: prev.moments.map((m, idx) =>
+                              idx === i
+                                ? {
+                                    ...m,
+                                    isPublic: next,
+                                    shareSlug:
+                                      m.shareSlug || generateShareSlug(m.title || `chapter-${chapterNum}`),
+                                  }
+                                : m
+                            ),
+                          }))
+                        }
+                      />
+                    </div>
+                  )}
+
                   <div className="photo-editor field-wide">
                     {previewUrl && (
                       <EditorThumb key={previewUrl} src={previewUrl} alt={`Selected chapter ${chapterNum}`} />
@@ -1667,20 +2089,46 @@ function Editor({
                           setSaveError('');
                           setUploadingCount((c) => c + 1);
                           try {
-                            const id = await onPhoto(file);
-                            newlyUploadedRef.current.add(id);
-                            if (item.image && isUploadedPhotoId(item.image)) {
-                              if (newlyUploadedRef.current.has(item.image)) {
-                                newlyUploadedRef.current.delete(item.image);
-                                await onDiscardUnsavedPhotos([item.image]);
-                              } else {
-                                pendingDeleteRef.current.add(item.image);
+                            if (isCloud) {
+                              if (item.photoId) {
+                                removedCloudPhotoIdsRef.current.add(item.photoId);
                               }
+                              if (item.image.startsWith('pending:')) {
+                                const oldPending = pendingCloudUploads[item.image];
+                                if (oldPending) URL.revokeObjectURL(oldPending.previewUrl);
+                              }
+                              const buffer = await file.arrayBuffer();
+                              const blob = new Blob([buffer], { type: file.type || 'image/jpeg' });
+                              const key = `pending:${crypto.randomUUID()}`;
+                              const preview = URL.createObjectURL(blob);
+                              setPendingCloudUploads((prev) => {
+                                const copy = { ...prev };
+                                if (item.image.startsWith('pending:')) delete copy[item.image];
+                                copy[key] = { blob, name: file.name, previewUrl: preview };
+                                return copy;
+                              });
+                              setDraft((prev) => ({
+                                ...prev,
+                                moments: prev.moments.map((m, idx) =>
+                                  idx === i ? { ...m, image: key, photoId: undefined } : m
+                                ),
+                              }));
+                            } else {
+                              const id = await onLocalPhoto(file);
+                              newlyUploadedLocalRef.current.add(id);
+                              if (item.image && isLocalUploadedPhotoId(item.image)) {
+                                if (newlyUploadedLocalRef.current.has(item.image)) {
+                                  newlyUploadedLocalRef.current.delete(item.image);
+                                  await onDiscardUnsavedLocalPhotos([item.image]);
+                                } else {
+                                  pendingLocalDeleteRef.current.add(item.image);
+                                }
+                              }
+                              updateMoment(i, 'image', id);
                             }
-                            updateMoment(i, 'image', id);
                           } catch (err) {
                             setUploadError(
-                              err instanceof Error ? err.message : 'Could not save that photograph in this browser.'
+                              err instanceof Error ? err.message : 'Could not prepare that photograph.'
                             );
                           } finally {
                             setUploadingCount((c) => Math.max(0, c - 1));
@@ -1694,20 +2142,59 @@ function Editor({
                         type="button"
                         className="remove-photo"
                         onClick={() => {
-                          if (isUploadedPhotoId(item.image)) {
-                            if (newlyUploadedRef.current.has(item.image)) {
-                              newlyUploadedRef.current.delete(item.image);
-                              void onDiscardUnsavedPhotos([item.image]);
-                            } else {
-                              pendingDeleteRef.current.add(item.image);
+                          if (isCloud) {
+                            if (item.photoId) removedCloudPhotoIdsRef.current.add(item.photoId);
+                            if (item.image.startsWith('pending:')) {
+                              const oldPending = pendingCloudUploads[item.image];
+                              if (oldPending) URL.revokeObjectURL(oldPending.previewUrl);
+                              setPendingCloudUploads((prev) => {
+                                const copy = { ...prev };
+                                delete copy[item.image];
+                                return copy;
+                              });
                             }
+                            setDraft((prev) => ({
+                              ...prev,
+                              moments: prev.moments.map((m, idx) =>
+                                idx === i ? { ...m, image: '', photoId: undefined } : m
+                              ),
+                            }));
+                          } else {
+                            if (isLocalUploadedPhotoId(item.image)) {
+                              if (newlyUploadedLocalRef.current.has(item.image)) {
+                                newlyUploadedLocalRef.current.delete(item.image);
+                                void onDiscardUnsavedLocalPhotos([item.image]);
+                              } else {
+                                pendingLocalDeleteRef.current.add(item.image);
+                              }
+                            }
+                            updateMoment(i, 'image', '');
                           }
-                          updateMoment(i, 'image', '');
                         }}
                       >
                         <Trash2 size={13} /> Remove photo
                       </button>
                     )}
+                    <div className="chapter-reorder-group">
+                      <button
+                        type="button"
+                        className="remove-photo"
+                        disabled={i === 0}
+                        onClick={() => moveChapter(i, -1)}
+                        title="Move chapter up"
+                      >
+                        <ArrowUp size={13} /> Up
+                      </button>
+                      <button
+                        type="button"
+                        className="remove-photo"
+                        disabled={i === draft.moments.length - 1}
+                        onClick={() => moveChapter(i, 1)}
+                        title="Move chapter down"
+                      >
+                        <ArrowDown size={13} /> Down
+                      </button>
+                    </div>
                     <button type="button" className="remove-photo" onClick={() => deleteChapter(i)}>
                       <Trash2 size={13} /> Delete chapter
                     </button>
@@ -1724,20 +2211,25 @@ function Editor({
 
         <div className="editor-footer">
           <div className="editor-footer-links">
-            {confirmBlank ? (
-              <>
-                <button type="button" className="reset-button reset-danger" onClick={() => void handleStartBlankClick()}>
-                  Confirm clear &amp; start blank
+            {!isCloud &&
+              (confirmBlank ? (
+                <>
+                  <button
+                    type="button"
+                    className="reset-button reset-danger"
+                    onClick={() => void handleStartBlankClick()}
+                  >
+                    Confirm clear &amp; start blank
+                  </button>
+                  <button type="button" className="reset-button" onClick={() => setConfirmBlank(false)}>
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button type="button" className="reset-button" onClick={() => void handleStartBlankClick()}>
+                  Start blank journal
                 </button>
-                <button type="button" className="reset-button" onClick={() => setConfirmBlank(false)}>
-                  Cancel
-                </button>
-              </>
-            ) : (
-              <button type="button" className="reset-button" onClick={() => void handleStartBlankClick()}>
-                Start blank journal
-              </button>
-            )}
+              ))}
             {!isDemo && (
               <button type="button" className="reset-button" onClick={onPreviewDemo}>
                 View demo
@@ -1751,24 +2243,12 @@ function Editor({
             onClick={() => void handleSave()}
           >
             <Check size={15} />{' '}
-            {uploadingCount > 0 ? 'Uploading photo...' : isSaving ? 'Saving & verifying...' : 'Save your story'}
+            {uploadingCount > 0 ? 'Preparing photo...' : isSaving ? 'Saving & verifying...' : 'Save your story'}
           </button>
         </div>
       </motion.div>
     </motion.div>
   );
-}
-
-function EditorThumb({ src, alt }: { src: string; alt: string }) {
-  const [broken, setBroken] = useState(false);
-  if (broken) {
-    return (
-      <div className="editor-thumb-fallback">
-        <ImageOff size={16} /> <span>Preview unavailable</span>
-      </div>
-    );
-  }
-  return <img src={src} alt={alt} onError={() => setBroken(true)} />;
 }
 
 export default App;

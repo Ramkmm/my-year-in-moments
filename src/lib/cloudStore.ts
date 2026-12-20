@@ -1,0 +1,939 @@
+import {
+  categoryLabel,
+  formatBytes,
+  generateShareSlug,
+  normalizeEventCategory,
+  pad2,
+  type ChapterGroupShareRow,
+  type ChapterRow,
+  type CloudYearbookBundle,
+  type EventCategory,
+  type GroupInviteRow,
+  type GroupMemberRow,
+  type GroupWithRole,
+  type Moment,
+  type MomentPhotoRow,
+  type MomentScope,
+  type PlanLimitRow,
+  type PlanTier,
+  type PrivateGroupRow,
+  type ProfileRow,
+  type SharedGroupChapter,
+  type Story,
+  type YearbookRow,
+} from '../types/journal';
+import {
+  clearAllLocalStorageAndPhotos,
+  getLocalPhotoBlobs,
+  isLocalUploadedPhotoId,
+  isStaticDemoImage,
+  normalizeMoments,
+} from './localBackup';
+import { requireSupabase } from './supabase';
+
+const BUCKET = 'moments';
+
+export function formatCloudError(err: unknown, context: 'upload' | 'group' | 'general' = 'general'): string {
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err
+        ? String((err as { message: unknown }).message)
+        : String(err ?? 'Unexpected error');
+
+  const lower = message.toLowerCase();
+
+  if (
+    context === 'upload' &&
+    (lower.includes('storage') ||
+      lower.includes('quota') ||
+      lower.includes('limit') ||
+      lower.includes('exceed') ||
+      lower.includes('plan'))
+  ) {
+    return `Storage quota exceeded for your current plan (${message}). Delete unused photos or upgrade to Pro or Prime for more storage.`;
+  }
+
+  if (
+    context === 'group' &&
+    (lower.includes('group') ||
+      lower.includes('free') ||
+      lower.includes('plan') ||
+      lower.includes('limit') ||
+      lower.includes('row-level security') ||
+      lower.includes('permission') ||
+      lower.includes('policy'))
+  ) {
+    return `Private groups require a Pro or Prime plan, or you have reached your plan's group limit (${message}). Upgrade your plan to create more private groups.`;
+  }
+
+  return message || 'Request failed. Please try again.';
+}
+
+function extensionForMime(mime: string, fallbackName?: string): string {
+  if (mime === 'image/png') return 'png';
+  if (mime === 'image/webp') return 'webp';
+  if (mime === 'image/jpeg' || mime === 'image/jpg') return 'jpg';
+  const match = fallbackName ? /\.([a-zA-Z0-9]+)$/.exec(fallbackName) : null;
+  return match ? match[1].toLowerCase() : 'jpg';
+}
+
+export async function signStoragePaths(paths: string[]): Promise<Record<string, string>> {
+  const unique = Array.from(new Set(paths.filter((p) => Boolean(p) && !isStaticDemoImage(p))));
+  if (unique.length === 0) return {};
+
+  const supabase = requireSupabase();
+  const signedMap: Record<string, string> = {};
+
+  const { data, error } = await supabase.storage.from(BUCKET).createSignedUrls(unique, 3600);
+  if (!error && Array.isArray(data)) {
+    for (const item of data) {
+      if (item.path && item.signedUrl) {
+        signedMap[item.path] = item.signedUrl;
+      }
+    }
+    return signedMap;
+  }
+
+  // Fallback to individual createSignedUrl calls if batch signing fails for any path.
+  await Promise.all(
+    unique.map(async (path) => {
+      const res = await supabase.storage.from(BUCKET).createSignedUrl(path, 3600);
+      if (!res.error && res.data?.signedUrl) {
+        signedMap[path] = res.data.signedUrl;
+      }
+    })
+  );
+
+  return signedMap;
+}
+
+export async function fetchProfileAndLimits(userId: string): Promise<{
+  profile: ProfileRow;
+  planLimits: Record<PlanTier, PlanLimitRow>;
+}> {
+  const supabase = requireSupabase();
+
+  let { data: profile, error: profileErr } = await supabase
+    .from('profiles')
+    .select('id, email, display_name, avatar_url, plan, storage_used_bytes, created_at, updated_at')
+    .eq('id', userId)
+    .maybeSingle<ProfileRow>();
+
+  // Signup trigger creates profiles asynchronously; retry briefly once if not visible yet.
+  if (!profile && !profileErr) {
+    await new Promise((r) => setTimeout(r, 450));
+    const retry = await supabase
+      .from('profiles')
+      .select('id, email, display_name, avatar_url, plan, storage_used_bytes, created_at, updated_at')
+      .eq('id', userId)
+      .maybeSingle<ProfileRow>();
+    profile = retry.data;
+    profileErr = retry.error;
+  }
+
+  if (profileErr) throw new Error(formatCloudError(profileErr));
+  if (!profile) {
+    throw new Error('User profile row was not found. Ensure the Supabase signup trigger is active.');
+  }
+
+  const { data: limitsData, error: limitsErr } = await supabase
+    .from('plan_limits')
+    .select('tier, storage_limit_bytes, max_private_groups, can_create_groups, monthly_price_inr')
+    .order('monthly_price_inr', { ascending: true });
+
+  if (limitsErr) throw new Error(formatCloudError(limitsErr));
+
+  const fallbackLimits: Record<PlanTier, PlanLimitRow> = {
+    free: { tier: 'free', storage_limit_bytes: 50 * 1024 * 1024, max_private_groups: 0, can_create_groups: false, monthly_price_inr: 0 },
+    pro: { tier: 'pro', storage_limit_bytes: 1024 * 1024 * 1024, max_private_groups: 5, can_create_groups: true, monthly_price_inr: 199 },
+    prime: { tier: 'prime', storage_limit_bytes: 10 * 1024 * 1024 * 1024, max_private_groups: 25, can_create_groups: true, monthly_price_inr: 499 },
+  };
+
+  for (const row of (limitsData ?? []) as PlanLimitRow[]) {
+    fallbackLimits[row.tier] = row;
+  }
+
+  return { profile, planLimits: fallbackLimits };
+}
+
+export async function fetchUserYearbooks(userId: string): Promise<{
+  bundles: CloudYearbookBundle[];
+  signedUrls: Record<string, string>;
+}> {
+  const supabase = requireSupabase();
+
+  const { data: yearbooksData, error: ybErr } = await supabase
+    .from('yearbooks')
+    .select(
+      'id, owner_id, title, subtitle, year, scope, cover_photo_path, stat_1_value, stat_1_label, stat_2_value, stat_2_label, stat_3_value, stat_3_label, stat_4_value, stat_4_label, is_public, share_slug, created_at, updated_at'
+    )
+    .eq('owner_id', userId)
+    .order('created_at', { ascending: true });
+
+  if (ybErr) throw new Error(formatCloudError(ybErr));
+  const yearbooks = (yearbooksData ?? []) as YearbookRow[];
+  if (yearbooks.length === 0) {
+    return { bundles: [], signedUrls: {} };
+  }
+
+  const yearbookIds = yearbooks.map((y) => y.id);
+  const { data: chaptersData, error: chErr } = await supabase
+    .from('chapters')
+    .select(
+      'id, yearbook_id, owner_id, chapter_number, title, story, category, scope, location_name, happened_on, is_public, share_slug, created_at, updated_at'
+    )
+    .in('yearbook_id', yearbookIds)
+    .order('chapter_number', { ascending: true });
+
+  if (chErr) throw new Error(formatCloudError(chErr));
+  const chapters = (chaptersData ?? []) as ChapterRow[];
+
+  const chapterIds = chapters.map((c) => c.id);
+  let photos: MomentPhotoRow[] = [];
+  if (chapterIds.length > 0) {
+    const { data: photosData, error: phErr } = await supabase
+      .from('moment_photos')
+      .select('id, chapter_id, owner_id, storage_path, mime_type, size_bytes, caption, sort_order, created_at')
+      .in('chapter_id', chapterIds)
+      .order('sort_order', { ascending: true })
+      .order('created_at', { ascending: true });
+
+    if (phErr) throw new Error(formatCloudError(phErr));
+    photos = (photosData ?? []) as MomentPhotoRow[];
+  }
+
+  const pathsToSign: string[] = [
+    ...yearbooks.map((y) => y.cover_photo_path ?? ''),
+    ...photos.map((p) => p.storage_path),
+  ];
+  const signedUrls = await signStoragePaths(pathsToSign);
+
+  const bundles: CloudYearbookBundle[] = yearbooks.map((yearbook) => {
+    const ybChapters = chapters
+      .filter((c) => c.yearbook_id === yearbook.id)
+      .sort((a, b) => a.chapter_number - b.chapter_number);
+    const ybChapterIds = new Set(ybChapters.map((c) => c.id));
+    const ybPhotos = photos.filter((p) => ybChapterIds.has(p.chapter_id));
+    return { yearbook, chapters: ybChapters, photos: ybPhotos };
+  });
+
+  return { bundles, signedUrls };
+}
+
+export function bundleToStory(bundle: CloudYearbookBundle): Story {
+  const { yearbook, chapters, photos } = bundle;
+  const colors = ['coral', 'blue', 'gold', 'purple'];
+  const photosByChapter = new Map<string, MomentPhotoRow[]>();
+  for (const p of photos) {
+    const list = photosByChapter.get(p.chapter_id) ?? [];
+    list.push(p);
+    photosByChapter.set(p.chapter_id, list);
+  }
+
+  const moments: Moment[] = chapters
+    .slice()
+    .sort((a, b) => a.chapter_number - b.chapter_number)
+    .map((ch, idx) => {
+      const chPhotos = photosByChapter.get(ch.id) ?? [];
+      const primary = chPhotos[0];
+      return {
+        id: ch.id,
+        month: pad2(idx + 1),
+        date: ch.happened_on ?? undefined,
+        title: ch.title,
+        type: categoryLabel(ch.category),
+        category: ch.category,
+        scope: ch.scope,
+        locationName: ch.location_name ?? '',
+        description: ch.story ?? '',
+        image: primary?.storage_path ?? '',
+        photoId: primary?.id,
+        photoMimeType: primary?.mime_type,
+        photoSizeBytes: primary?.size_bytes,
+        isPublic: ch.is_public,
+        shareSlug: ch.share_slug ?? undefined,
+        color: colors[idx % colors.length],
+        isNew: false,
+      };
+    });
+
+  return {
+    id: yearbook.id,
+    name: yearbook.title,
+    year: String(yearbook.year ?? 2026),
+    scope: yearbook.scope,
+    tagline: yearbook.subtitle ?? '',
+    coverPhotoPath: yearbook.cover_photo_path,
+    isPublic: yearbook.is_public,
+    shareSlug: yearbook.share_slug ?? undefined,
+    stats: [
+      { value: yearbook.stat_1_value ?? '0', label: yearbook.stat_1_label ?? 'chapters captured', icon: '✳' },
+      { value: yearbook.stat_2_value ?? '0', label: yearbook.stat_2_label ?? 'places visited', icon: '⌁' },
+      { value: yearbook.stat_3_value ?? '365', label: yearbook.stat_3_label ?? 'days of showing up', icon: '♡' },
+      { value: yearbook.stat_4_value ?? '0', label: yearbook.stat_4_label ?? 'moments kept', icon: '✧' },
+    ],
+    moments,
+  };
+}
+
+async function uploadPhotoAndRecord(
+  userId: string,
+  chapterId: string,
+  file: Blob,
+  originalName?: string
+): Promise<MomentPhotoRow> {
+  const supabase = requireSupabase();
+  const buffer = await file.arrayBuffer();
+  const mimeType = file.type || 'image/jpeg';
+  const blob = new Blob([buffer], { type: mimeType });
+  const ext = extensionForMime(mimeType, originalName);
+  const uniqueName = `${crypto.randomUUID()}.${ext}`;
+  const storagePath = `${userId}/${chapterId}/${uniqueName}`;
+
+  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
+    contentType: mimeType,
+    upsert: false,
+  });
+
+  if (uploadErr) {
+    throw new Error(formatCloudError(uploadErr, 'upload'));
+  }
+
+  const { data: photoRow, error: insertErr } = await supabase
+    .from('moment_photos')
+    .insert({
+      chapter_id: chapterId,
+      owner_id: userId,
+      storage_path: storagePath,
+      mime_type: mimeType,
+      size_bytes: blob.size,
+      caption: null,
+      sort_order: 0,
+    })
+    .select('id, chapter_id, owner_id, storage_path, mime_type, size_bytes, caption, sort_order, created_at')
+    .single<MomentPhotoRow>();
+
+  if (insertErr || !photoRow) {
+    // Roll back uploaded storage object so orphaned files never remain on quota rejection.
+    await supabase.storage.from(BUCKET).remove([storagePath]).catch(() => {});
+    throw new Error(formatCloudError(insertErr ?? new Error('Could not save photo metadata.'), 'upload'));
+  }
+
+  return photoRow;
+}
+
+async function deletePhotoRecordAndObject(photo: Pick<MomentPhotoRow, 'id' | 'storage_path'>): Promise<void> {
+  const supabase = requireSupabase();
+  const { error: rowErr } = await supabase.from('moment_photos').delete().eq('id', photo.id);
+  if (rowErr) throw new Error(formatCloudError(rowErr));
+
+  const { error: storageErr } = await supabase.storage.from(BUCKET).remove([photo.storage_path]);
+  if (storageErr) {
+    throw new Error(formatCloudError(storageErr));
+  }
+}
+
+export type PendingCloudUpload = {
+  blob: Blob;
+  name: string;
+  previewUrl: string;
+};
+
+export async function createCloudYearbook(
+  userId: string,
+  params: { title: string; subtitle: string; year: number; scope: MomentScope }
+): Promise<YearbookRow> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from('yearbooks')
+    .insert({
+      owner_id: userId,
+      title: params.title.trim() || 'My Yearbook',
+      subtitle: params.subtitle.trim() || null,
+      year: params.year || 2026,
+      scope: params.scope,
+      stat_1_value: '0',
+      stat_1_label: 'chapters captured',
+      stat_2_value: '0',
+      stat_2_label: 'places visited',
+      stat_3_value: '365',
+      stat_3_label: 'days of showing up',
+      stat_4_value: '0',
+      stat_4_label: 'moments kept',
+      is_public: false,
+      share_slug: generateShareSlug(params.title || `year-${params.year}`),
+    })
+    .select(
+      'id, owner_id, title, subtitle, year, scope, cover_photo_path, stat_1_value, stat_1_label, stat_2_value, stat_2_label, stat_3_value, stat_3_label, stat_4_value, stat_4_label, is_public, share_slug, created_at, updated_at'
+    )
+    .single<YearbookRow>();
+
+  if (error || !data) throw new Error(formatCloudError(error));
+  return data;
+}
+
+export async function deleteCloudYearbook(yearbookId: string, existingPhotos: MomentPhotoRow[]): Promise<void> {
+  const supabase = requireSupabase();
+
+  for (const photo of existingPhotos) {
+    await deletePhotoRecordAndObject(photo);
+  }
+
+  const { error } = await supabase.from('yearbooks').delete().eq('id', yearbookId);
+  if (error) throw new Error(formatCloudError(error));
+}
+
+export async function saveCloudYearbook(params: {
+  userId: string;
+  draft: Story;
+  existingBundle: CloudYearbookBundle | null;
+  pendingUploads: Record<string, PendingCloudUpload>;
+  removedPhotoIds: string[];
+}): Promise<{ bundle: CloudYearbookBundle; signedUrls: Record<string, string> }> {
+  const supabase = requireSupabase();
+  const { userId, draft, existingBundle, pendingUploads, removedPhotoIds } = params;
+
+  const yearNum = Number.parseInt(draft.year, 10) || 2026;
+  const yearbookSlug = draft.shareSlug || generateShareSlug(`${draft.name}-${yearNum}`);
+
+  let yearbookId = existingBundle?.yearbook.id ?? draft.id;
+  if (!yearbookId) {
+    const created = await createCloudYearbook(userId, {
+      title: draft.name,
+      subtitle: draft.tagline,
+      year: yearNum,
+      scope: draft.scope,
+    });
+    yearbookId = created.id;
+  }
+
+  const { error: ybUpdateErr } = await supabase
+    .from('yearbooks')
+    .update({
+      title: draft.name.trim() || 'My Yearbook',
+      subtitle: draft.tagline.trim() || null,
+      year: yearNum,
+      scope: draft.scope,
+      stat_1_value: draft.stats[0]?.value ?? '0',
+      stat_1_label: draft.stats[0]?.label ?? 'chapters captured',
+      stat_2_value: draft.stats[1]?.value ?? '0',
+      stat_2_label: draft.stats[1]?.label ?? 'places visited',
+      stat_3_value: draft.stats[2]?.value ?? '365',
+      stat_3_label: draft.stats[2]?.label ?? 'days of showing up',
+      stat_4_value: draft.stats[3]?.value ?? '0',
+      stat_4_label: draft.stats[3]?.label ?? 'moments kept',
+      is_public: Boolean(draft.isPublic),
+      share_slug: yearbookSlug,
+    })
+    .eq('id', yearbookId)
+    .eq('owner_id', userId);
+
+  if (ybUpdateErr) throw new Error(formatCloudError(ybUpdateErr));
+
+  const existingChapters = existingBundle?.chapters ?? [];
+  const existingPhotos = existingBundle?.photos ?? [];
+  const existingChapterIds = new Set(existingChapters.map((c) => c.id));
+  const keptExistingIds = new Set(
+    draft.moments.filter((m) => !m.isNew && m.id && existingChapterIds.has(m.id)).map((m) => m.id!)
+  );
+
+  // 1. Delete removed chapters and their storage objects first so storage_used_bytes frees up.
+  const deletedChapterIds = existingChapters.filter((c) => !keptExistingIds.has(c.id)).map((c) => c.id);
+  if (deletedChapterIds.length > 0) {
+    const photosOfDeleted = existingPhotos.filter((p) => deletedChapterIds.includes(p.chapter_id));
+    for (const p of photosOfDeleted) {
+      await deletePhotoRecordAndObject(p);
+    }
+    const { error: delChErr } = await supabase.from('chapters').delete().in('id', deletedChapterIds);
+    if (delChErr) throw new Error(formatCloudError(delChErr));
+  }
+
+  // 2. Delete replaced or explicitly removed photos on surviving chapters before uploading new ones.
+  const removedPhotoSet = new Set(removedPhotoIds);
+  for (const p of existingPhotos) {
+    if (removedPhotoSet.has(p.id) && keptExistingIds.has(p.chapter_id)) {
+      await deletePhotoRecordAndObject(p);
+    }
+  }
+
+  // 3. Temporarily shift surviving chapters to high chapter_numbers to prevent unique index collisions on reorder.
+  const survivingExisting = draft.moments.filter((m) => !m.isNew && m.id && existingChapterIds.has(m.id));
+  for (let idx = 0; idx < survivingExisting.length; idx++) {
+    const chId = survivingExisting[idx].id!;
+    const { error: shiftErr } = await supabase
+      .from('chapters')
+      .update({ chapter_number: 10000 + idx })
+      .eq('id', chId)
+      .eq('owner_id', userId);
+    if (shiftErr) throw new Error(formatCloudError(shiftErr));
+  }
+
+  // 4. Upsert chapters sequentially (1..N) and upload any pending photos for each chapter.
+  const uploadedPathsByIndex: string[] = [];
+  for (let idx = 0; idx < draft.moments.length; idx++) {
+    const m = draft.moments[idx];
+    const chapterNumber = idx + 1;
+    const chSlug = m.shareSlug || generateShareSlug(m.title || `chapter-${chapterNumber}`);
+    const isExisting = !m.isNew && Boolean(m.id) && existingChapterIds.has(m.id!);
+
+    let savedChapterId: string;
+    if (isExisting) {
+      const { error: upErr } = await supabase
+        .from('chapters')
+        .update({
+          chapter_number: chapterNumber,
+          title: m.title.trim() || 'Untitled chapter',
+          story: m.description.trim() || null,
+          category: m.category ?? normalizeEventCategory(m.type),
+          scope: m.scope ?? draft.scope,
+          location_name: m.locationName?.trim() || null,
+          happened_on: m.date?.trim() || null,
+          is_public: Boolean(m.isPublic),
+          share_slug: chSlug,
+        })
+        .eq('id', m.id!)
+        .eq('owner_id', userId);
+      if (upErr) throw new Error(formatCloudError(upErr));
+      savedChapterId = m.id!;
+    } else {
+      const { data: insCh, error: insErr } = await supabase
+        .from('chapters')
+        .insert({
+          yearbook_id: yearbookId,
+          owner_id: userId,
+          chapter_number: chapterNumber,
+          title: m.title.trim() || 'Untitled chapter',
+          story: m.description.trim() || null,
+          category: m.category ?? normalizeEventCategory(m.type),
+          scope: m.scope ?? draft.scope,
+          location_name: m.locationName?.trim() || null,
+          happened_on: m.date?.trim() || null,
+          is_public: Boolean(m.isPublic),
+          share_slug: chSlug,
+        })
+        .select('id')
+        .single<{ id: string }>();
+      if (insErr || !insCh) throw new Error(formatCloudError(insErr));
+      savedChapterId = insCh.id;
+    }
+
+    if (m.image.startsWith('pending:') && pendingUploads[m.image]) {
+      const pending = pendingUploads[m.image];
+      const photoRow = await uploadPhotoAndRecord(userId, savedChapterId, pending.blob, pending.name);
+      uploadedPathsByIndex[idx] = photoRow.storage_path;
+    } else if (m.image && !isStaticDemoImage(m.image)) {
+      uploadedPathsByIndex[idx] = m.image;
+    } else {
+      uploadedPathsByIndex[idx] = '';
+    }
+  }
+
+  // 5. Update cover_photo_path on the yearbook (prefer chapter 2 photo, else first non-empty photo).
+  const coverPath =
+    uploadedPathsByIndex[1] || uploadedPathsByIndex.find((p) => Boolean(p)) || null;
+  await supabase
+    .from('yearbooks')
+    .update({ cover_photo_path: coverPath })
+    .eq('id', yearbookId)
+    .eq('owner_id', userId);
+
+  const { bundles, signedUrls } = await fetchUserYearbooks(userId);
+  const updated = bundles.find((b) => b.yearbook.id === yearbookId);
+  if (!updated) {
+    throw new Error('Yearbook was saved but could not be reloaded from Supabase.');
+  }
+
+  return { bundle: updated, signedUrls };
+}
+
+export async function toggleYearbookPublicShare(
+  userId: string,
+  yearbook: YearbookRow,
+  isPublic: boolean
+): Promise<YearbookRow> {
+  const supabase = requireSupabase();
+  const slug = yearbook.share_slug || generateShareSlug(`${yearbook.title}-${yearbook.year}`);
+  const { data, error } = await supabase
+    .from('yearbooks')
+    .update({ is_public: isPublic, share_slug: slug })
+    .eq('id', yearbook.id)
+    .eq('owner_id', userId)
+    .select(
+      'id, owner_id, title, subtitle, year, scope, cover_photo_path, stat_1_value, stat_1_label, stat_2_value, stat_2_label, stat_3_value, stat_3_label, stat_4_value, stat_4_label, is_public, share_slug, created_at, updated_at'
+    )
+    .single<YearbookRow>();
+
+  if (error || !data) throw new Error(formatCloudError(error));
+  return data;
+}
+
+export async function importLocalStoryToCloud(userId: string, localStory: Story): Promise<string> {
+  const supabase = requireSupabase();
+  const localBlobs = await getLocalPhotoBlobs().catch(() => ({} as Record<string, Blob>));
+  const moments = normalizeMoments(localStory.moments);
+  const yearNum = Number.parseInt(localStory.year, 10) || 2026;
+
+  // Step 1: Create yearbooks row.
+  const { data: yearbook, error: ybErr } = await supabase
+    .from('yearbooks')
+    .insert({
+      owner_id: userId,
+      title: localStory.name.trim() || 'My Yearbook',
+      subtitle: localStory.tagline.trim() || null,
+      year: yearNum,
+      scope: localStory.scope ?? 'yearly',
+      stat_1_value: localStory.stats[0]?.value ?? '0',
+      stat_1_label: localStory.stats[0]?.label ?? 'chapters captured',
+      stat_2_value: localStory.stats[1]?.value ?? '0',
+      stat_2_label: localStory.stats[1]?.label ?? 'places visited',
+      stat_3_value: localStory.stats[2]?.value ?? '365',
+      stat_3_label: localStory.stats[2]?.label ?? 'days of showing up',
+      stat_4_value: localStory.stats[3]?.value ?? '0',
+      stat_4_label: localStory.stats[3]?.label ?? 'moments kept',
+      is_public: false,
+      share_slug: generateShareSlug(`${localStory.name}-${yearNum}`),
+    })
+    .select('id')
+    .single<{ id: string }>();
+
+  if (ybErr || !yearbook) throw new Error(formatCloudError(ybErr));
+
+  const uploadedPaths: string[] = [];
+  for (let idx = 0; idx < moments.length; idx++) {
+    const m = moments[idx];
+    const { data: ch, error: chErr } = await supabase
+      .from('chapters')
+      .insert({
+        yearbook_id: yearbook.id,
+        owner_id: userId,
+        chapter_number: idx + 1,
+        title: m.title.trim() || 'Untitled chapter',
+        story: m.description.trim() || null,
+        category: m.category ?? normalizeEventCategory(m.type),
+        scope: m.scope ?? localStory.scope ?? 'yearly',
+        location_name: m.locationName?.trim() || null,
+        happened_on: m.date?.trim() || null,
+        is_public: false,
+        share_slug: generateShareSlug(m.title || `chapter-${idx + 1}`),
+      })
+      .select('id')
+      .single<{ id: string }>();
+
+    if (chErr || !ch) throw new Error(formatCloudError(chErr));
+
+    if (isLocalUploadedPhotoId(m.image) && localBlobs[m.image]) {
+      const photoRow = await uploadPhotoAndRecord(userId, ch.id, localBlobs[m.image]);
+      uploadedPaths.push(photoRow.storage_path);
+    }
+  }
+
+  if (uploadedPaths.length > 0) {
+    await supabase
+      .from('yearbooks')
+      .update({ cover_photo_path: uploadedPaths[1] ?? uploadedPaths[0] })
+      .eq('id', yearbook.id)
+      .eq('owner_id', userId);
+  }
+
+  // Only clear local draft after all Supabase inserts and uploads succeed.
+  await clearAllLocalStorageAndPhotos();
+  return yearbook.id;
+}
+
+export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> {
+  const supabase = requireSupabase();
+
+  const { data: memberships, error: memErr } = await supabase
+    .from('group_members')
+    .select('group_id, user_id, role, joined_at')
+    .eq('user_id', userId);
+
+  if (memErr) throw new Error(formatCloudError(memErr));
+  const memberRows = (memberships ?? []) as GroupMemberRow[];
+
+  const { data: ownedGroups, error: ownErr } = await supabase
+    .from('private_groups')
+    .select('id, owner_id, name, description, category, created_at')
+    .eq('owner_id', userId);
+
+  if (ownErr) throw new Error(formatCloudError(ownErr));
+
+  const memberGroupIds = memberRows.map((m) => m.group_id);
+  let joinedGroups: PrivateGroupRow[] = [];
+  if (memberGroupIds.length > 0) {
+    const { data, error } = await supabase
+      .from('private_groups')
+      .select('id, owner_id, name, description, category, created_at')
+      .in('id', memberGroupIds);
+    if (error) throw new Error(formatCloudError(error));
+    joinedGroups = (data ?? []) as PrivateGroupRow[];
+  }
+
+  const byId = new Map<string, GroupWithRole>();
+  for (const g of (ownedGroups ?? []) as PrivateGroupRow[]) {
+    byId.set(g.id, { ...g, role: 'owner' });
+  }
+  for (const g of joinedGroups) {
+    const mem = memberRows.find((m) => m.group_id === g.id);
+    if (!byId.has(g.id)) {
+      byId.set(g.id, { ...g, role: mem?.role ?? 'member' });
+    }
+  }
+
+  return Array.from(byId.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
+}
+
+export async function createPrivateGroup(
+  userId: string,
+  params: { name: string; description: string; category: EventCategory }
+): Promise<PrivateGroupRow> {
+  const supabase = requireSupabase();
+  const { data: group, error: groupErr } = await supabase
+    .from('private_groups')
+    .insert({
+      owner_id: userId,
+      name: params.name.trim(),
+      description: params.description.trim() || null,
+      category: params.category,
+    })
+    .select('id, owner_id, name, description, category, created_at')
+    .single<PrivateGroupRow>();
+
+  if (groupErr || !group) {
+    throw new Error(formatCloudError(groupErr, 'group'));
+  }
+
+  // Insert owner membership if no DB trigger already added it (ignore 23505 duplicate key).
+  const { error: memErr } = await supabase.from('group_members').insert({
+    group_id: group.id,
+    user_id: userId,
+    role: 'owner',
+  });
+  if (memErr && memErr.code !== '23505') {
+    throw new Error(formatCloudError(memErr, 'group'));
+  }
+
+  return group;
+}
+
+export async function fetchGroupDetails(groupId: string): Promise<{
+  shares: SharedGroupChapter[];
+  invites: GroupInviteRow[];
+  signedUrls: Record<string, string>;
+}> {
+  const supabase = requireSupabase();
+
+  const { data: shareRowsData, error: shErr } = await supabase
+    .from('chapter_group_shares')
+    .select('chapter_id, group_id, shared_by, shared_at')
+    .eq('group_id', groupId)
+    .order('shared_at', { ascending: false });
+
+  if (shErr) throw new Error(formatCloudError(shErr));
+  const shareRows = (shareRowsData ?? []) as ChapterGroupShareRow[];
+
+  let shares: SharedGroupChapter[] = [];
+  let signedUrls: Record<string, string> = {};
+
+  if (shareRows.length > 0) {
+    const chapterIds = shareRows.map((s) => s.chapter_id);
+    const { data: chData, error: chErr } = await supabase
+      .from('chapters')
+      .select(
+        'id, yearbook_id, owner_id, chapter_number, title, story, category, scope, location_name, happened_on, is_public, share_slug, created_at, updated_at'
+      )
+      .in('id', chapterIds);
+    if (chErr) throw new Error(formatCloudError(chErr));
+    const chapters = (chData ?? []) as ChapterRow[];
+
+    const { data: phData, error: phErr } = await supabase
+      .from('moment_photos')
+      .select('id, chapter_id, owner_id, storage_path, mime_type, size_bytes, caption, sort_order, created_at')
+      .in('chapter_id', chapterIds)
+      .order('sort_order', { ascending: true });
+    if (phErr) throw new Error(formatCloudError(phErr));
+    const photos = (phData ?? []) as MomentPhotoRow[];
+
+    signedUrls = await signStoragePaths(photos.map((p) => p.storage_path));
+
+    shares = shareRows
+      .map((share) => {
+        const chapter = chapters.find((c) => c.id === share.chapter_id);
+        if (!chapter) return null;
+        return {
+          share,
+          chapter,
+          photos: photos.filter((p) => p.chapter_id === chapter.id),
+        };
+      })
+      .filter((item): item is SharedGroupChapter => item !== null);
+  }
+
+  const { data: invData, error: invErr } = await supabase
+    .from('group_invites')
+    .select('id, group_id, invited_by, invited_email, invite_token, status, expires_at, created_at')
+    .eq('group_id', groupId)
+    .order('created_at', { ascending: false });
+
+  if (invErr) throw new Error(formatCloudError(invErr));
+
+  return { shares, invites: (invData ?? []) as GroupInviteRow[], signedUrls };
+}
+
+export async function shareChapterWithGroup(chapterId: string, groupId: string, userId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.from('chapter_group_shares').insert({
+    chapter_id: chapterId,
+    group_id: groupId,
+    shared_by: userId,
+  });
+  if (error && error.code !== '23505') {
+    throw new Error(formatCloudError(error, 'group'));
+  }
+}
+
+export async function unshareChapterFromGroup(chapterId: string, groupId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase
+    .from('chapter_group_shares')
+    .delete()
+    .eq('chapter_id', chapterId)
+    .eq('group_id', groupId);
+  if (error) throw new Error(formatCloudError(error));
+}
+
+export async function createGroupInvite(
+  groupId: string,
+  userId: string,
+  invitedEmail: string
+): Promise<GroupInviteRow> {
+  const supabase = requireSupabase();
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const { data, error } = await supabase
+    .from('group_invites')
+    .insert({
+      group_id: groupId,
+      invited_by: userId,
+      invited_email: invitedEmail.trim().toLowerCase(),
+      invite_token: crypto.randomUUID(),
+      status: 'pending',
+      expires_at: expiresAt,
+    })
+    .select('id, group_id, invited_by, invited_email, invite_token, status, expires_at, created_at')
+    .single<GroupInviteRow>();
+
+  if (error || !data) throw new Error(formatCloudError(error, 'group'));
+  return data;
+}
+
+export async function acceptGroupInvite(inviteToken: string, userId: string): Promise<string> {
+  const supabase = requireSupabase();
+  const { data: invite, error: invErr } = await supabase
+    .from('group_invites')
+    .select('id, group_id, invited_email, status, expires_at')
+    .eq('invite_token', inviteToken.trim())
+    .maybeSingle<Pick<GroupInviteRow, 'id' | 'group_id' | 'invited_email' | 'status' | 'expires_at'>>();
+
+  if (invErr) throw new Error(formatCloudError(invErr, 'group'));
+  if (!invite) throw new Error('Invite link is invalid or has already expired.');
+  if (invite.expires_at && new Date(invite.expires_at).getTime() < Date.now()) {
+    throw new Error('This group invite link has expired.');
+  }
+
+  const { error: memErr } = await supabase.from('group_members').insert({
+    group_id: invite.group_id,
+    user_id: userId,
+    role: 'member',
+  });
+  if (memErr && memErr.code !== '23505') {
+    throw new Error(formatCloudError(memErr, 'group'));
+  }
+
+  await supabase.from('group_invites').update({ status: 'accepted' }).eq('id', invite.id);
+  return invite.group_id;
+}
+
+export type PublicShareResult =
+  | { kind: 'yearbook'; story: Story; signedUrls: Record<string, string> }
+  | { kind: 'chapter'; chapter: ChapterRow; photos: MomentPhotoRow[]; signedUrls: Record<string, string> };
+
+export async function fetchPublicShareBySlug(slug: string): Promise<PublicShareResult | null> {
+  const supabase = requireSupabase();
+
+  const { data: yb, error: ybErr } = await supabase
+    .from('yearbooks')
+    .select(
+      'id, owner_id, title, subtitle, year, scope, cover_photo_path, stat_1_value, stat_1_label, stat_2_value, stat_2_label, stat_3_value, stat_3_label, stat_4_value, stat_4_label, is_public, share_slug, created_at, updated_at'
+    )
+    .eq('share_slug', slug)
+    .eq('is_public', true)
+    .maybeSingle<YearbookRow>();
+
+  if (ybErr) throw new Error(formatCloudError(ybErr));
+
+  if (yb) {
+    const { data: chData, error: chErr } = await supabase
+      .from('chapters')
+      .select(
+        'id, yearbook_id, owner_id, chapter_number, title, story, category, scope, location_name, happened_on, is_public, share_slug, created_at, updated_at'
+      )
+      .eq('yearbook_id', yb.id)
+      .order('chapter_number', { ascending: true });
+    if (chErr) throw new Error(formatCloudError(chErr));
+    const chapters = (chData ?? []) as ChapterRow[];
+    const chapterIds = chapters.map((c) => c.id);
+
+    let photos: MomentPhotoRow[] = [];
+    if (chapterIds.length > 0) {
+      const { data: phData } = await supabase
+        .from('moment_photos')
+        .select('id, chapter_id, owner_id, storage_path, mime_type, size_bytes, caption, sort_order, created_at')
+        .in('chapter_id', chapterIds)
+        .order('sort_order', { ascending: true });
+      photos = (phData ?? []) as MomentPhotoRow[];
+    }
+
+    const signedUrls = await signStoragePaths([
+      yb.cover_photo_path ?? '',
+      ...photos.map((p) => p.storage_path),
+    ]).catch(() => ({} as Record<string, string>));
+
+    return {
+      kind: 'yearbook',
+      story: bundleToStory({ yearbook: yb, chapters, photos }),
+      signedUrls,
+    };
+  }
+
+  const { data: ch, error: chErr } = await supabase
+    .from('chapters')
+    .select(
+      'id, yearbook_id, owner_id, chapter_number, title, story, category, scope, location_name, happened_on, is_public, share_slug, created_at, updated_at'
+    )
+    .eq('share_slug', slug)
+    .eq('is_public', true)
+    .maybeSingle<ChapterRow>();
+
+  if (chErr) throw new Error(formatCloudError(chErr));
+  if (!ch) return null;
+
+  const { data: phData } = await supabase
+    .from('moment_photos')
+    .select('id, chapter_id, owner_id, storage_path, mime_type, size_bytes, caption, sort_order, created_at')
+    .eq('chapter_id', ch.id)
+    .order('sort_order', { ascending: true });
+  const photos = (phData ?? []) as MomentPhotoRow[];
+  const signedUrls = await signStoragePaths(photos.map((p) => p.storage_path)).catch(
+    () => ({} as Record<string, string>)
+  );
+
+  return { kind: 'chapter', chapter: ch, photos, signedUrls };
+}
+
+export function describePlanSummary(profile: ProfileRow, limits: Record<PlanTier, PlanLimitRow>): string {
+  const limit = limits[profile.plan];
+  return `${profile.plan.toUpperCase()} · ${formatBytes(profile.storage_used_bytes)} / ${formatBytes(
+    limit.storage_limit_bytes
+  )}`;
+}
