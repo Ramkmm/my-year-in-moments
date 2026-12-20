@@ -231,3 +231,11 @@
 @media(max-width:650px){
   .group-moment-row{grid-template-columns:1fr}
 }
+
+
+.invite-row-rich{flex-direction:column;align-items:stretch;gap:8px}
+.invite-row-meta{display:flex;flex-direction:column;gap:4px}
+.invite-status-pill{margin-left:8px;font-size:9px;text-transform:uppercase;color:#5c4b70;font-weight:700}
+.invite-code-line{font-size:10px;color:#5f5568;word-break:break-all}
+.invite-code-line code{background:#ece6f3;padding:2px 5px;border-radius:2px;color:#271e33;font-size:10px}
+.invite-row-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}

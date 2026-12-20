@@ -92,11 +92,18 @@ export function GroupsModal({
   // Invite form state
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviting, setInviting] = useState(false);
-  const [copiedToken, setCopiedToken] = useState('');
+  const [copiedId, setCopiedId] = useState('');
 
   // Accept invite state
   const [joinToken, setJoinToken] = useState(initialInviteToken);
   const [joining, setJoining] = useState(false);
+
+  useEffect(() => {
+    if (initialInviteToken) {
+      setJoinToken(initialInviteToken);
+      setActiveTab('create_join');
+    }
+  }, [initialInviteToken]);
 
   const ownedGroups = useMemo(
     () => groups.filter((g) => g.role === 'owner' || g.owner_id === userId),
@@ -360,8 +367,7 @@ export function GroupsModal({
     setNotice('');
     setJoining(true);
     try {
-      const cleanToken = joinToken.includes('/invite/') ? joinToken.split('/invite/').pop() ?? '' : joinToken;
-      const groupId = await acceptGroupInvite(cleanToken);
+      const groupId = await acceptGroupInvite(joinToken);
       setJoinToken('');
       onConsumeInviteToken();
       setNotice('Joined private group!');
@@ -374,12 +380,11 @@ export function GroupsModal({
     }
   };
 
-  const copyInviteLink = async (token: string) => {
-    const url = `${window.location.origin}/invite/${token}`;
+  const copyText = async (value: string, key: string) => {
     try {
-      await navigator.clipboard.writeText(url);
-      setCopiedToken(token);
-      window.setTimeout(() => setCopiedToken(''), 1800);
+      await navigator.clipboard.writeText(value);
+      setCopiedId(key);
+      window.setTimeout(() => setCopiedId(''), 1800);
     } catch {
       /* ignore */
     }
@@ -788,6 +793,10 @@ export function GroupsModal({
                       <div className="groups-section-title" style={{ marginTop: 18 }}>
                         Invite members
                       </div>
+                      <p className="groups-muted" style={{ marginBottom: 8 }}>
+                        Creating an invite generates a shareable link and token below. Automatic server email is not
+                        enabled yet—send the invite directly using Copy, WhatsApp, or Email.
+                      </p>
                       <form className="group-invite-join" onSubmit={(e) => void handleSendInvite(e)}>
                         <input
                           type="email"
@@ -797,27 +806,64 @@ export function GroupsModal({
                           required
                         />
                         <button type="submit" className="button button-dark" disabled={inviting}>
-                          <Mail size={13} /> {inviting ? 'Sending...' : 'Create invite'}
+                          <Mail size={13} /> {inviting ? 'Creating...' : 'Create invite'}
                         </button>
                       </form>
                       {invites.length > 0 && (
                         <div className="invites-list">
-                          {invites.map((inv) => (
-                            <div className="invite-row" key={inv.id}>
-                              <div>
-                                <strong>{inv.invited_email}</strong>
-                                <span>{inv.status}</span>
+                          {invites.map((inv) => {
+                            const inviteLink = `${window.location.origin}/invite/${inv.invite_token}`;
+                            const shareBody = `You're invited to join "${selectedGroup.name}" on My Year in Moments!\n\nOpen this invite link: ${inviteLink}\nOr paste invite token: ${inv.invite_token}`;
+                            const waHref = `https://wa.me/?text=${encodeURIComponent(shareBody)}`;
+                            const mailHref = `mailto:${encodeURIComponent(inv.invited_email)}?subject=${encodeURIComponent(
+                              `Join "${selectedGroup.name}" on My Year in Moments`
+                            )}&body=${encodeURIComponent(shareBody)}`;
+                            return (
+                              <div className="invite-row invite-row-rich" key={inv.id}>
+                                <div className="invite-row-meta">
+                                  <div>
+                                    <strong>{inv.invited_email}</strong>
+                                    <span className="invite-status-pill">{inv.status}</span>
+                                  </div>
+                                  <div className="invite-code-line">
+                                    <span>Link:</span> <code>{inviteLink}</code>
+                                  </div>
+                                  <div className="invite-code-line">
+                                    <span>Token:</span> <code>{inv.invite_token}</code>
+                                  </div>
+                                </div>
+                                <div className="invite-row-actions">
+                                  <button
+                                    type="button"
+                                    className="share-chip"
+                                    onClick={() => void copyText(inviteLink, `link-${inv.id}`)}
+                                  >
+                                    {copiedId === `link-${inv.id}` ? <Check size={12} /> : <Copy size={12} />}
+                                    {copiedId === `link-${inv.id}` ? 'Copied link' : 'Copy link'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="share-chip"
+                                    onClick={() => void copyText(inv.invite_token, `token-${inv.id}`)}
+                                  >
+                                    {copiedId === `token-${inv.id}` ? <Check size={12} /> : <Copy size={12} />}
+                                    {copiedId === `token-${inv.id}` ? 'Copied token' : 'Copy token'}
+                                  </button>
+                                  <a
+                                    className="share-chip"
+                                    href={waHref}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    Send via WhatsApp
+                                  </a>
+                                  <a className="share-chip" href={mailHref}>
+                                    Send via Email
+                                  </a>
+                                </div>
                               </div>
-                              <button
-                                type="button"
-                                className="share-chip"
-                                onClick={() => void copyInviteLink(inv.invite_token)}
-                              >
-                                {copiedToken === inv.invite_token ? <Check size={12} /> : <Copy size={12} />}
-                                {copiedToken === inv.invite_token ? 'Copied link' : 'Copy invite link'}
-                              </button>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </>

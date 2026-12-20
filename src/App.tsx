@@ -49,6 +49,7 @@ import {
   createCloudYearbook,
   deleteCloudYearbook,
   describePlanSummary,
+  extractInviteToken,
   fetchProfileAndLimits,
   fetchUserYearbooks,
   formatCloudError,
@@ -127,23 +128,63 @@ function loadInitialLocalState(): { story: Story; isDemo: boolean; hasSavedStory
   return { story: DEMO_STORY, isDemo: true, hasSavedStory: false };
 }
 
+const PENDING_INVITE_STORAGE_KEY = 'pending_group_invite_token';
+
+function readStoredInviteToken(): string {
+  try {
+    return sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function saveStoredInviteToken(token: string) {
+  try {
+    if (token) {
+      sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, token);
+    } else {
+      sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+    }
+  } catch {
+    /* ignore sessionStorage errors */
+  }
+}
+
 function parseRoutePath(pathname: string): { shareSlug: string; inviteToken: string } {
   const shareMatch = /^\/share\/([^/]+)\/?$/.exec(pathname);
   if (shareMatch) {
     return { shareSlug: decodeURIComponent(shareMatch[1]), inviteToken: '' };
   }
-  const inviteMatch = /^\/invite\/([^/]+)\/?$/.exec(pathname);
+  const inviteMatch = /^\/invite\/(.+)$/.exec(pathname);
   if (inviteMatch) {
-    return { shareSlug: '', inviteToken: decodeURIComponent(inviteMatch[1]) };
+    return { shareSlug: '', inviteToken: extractInviteToken(decodeURIComponent(inviteMatch[1])) };
   }
   return { shareSlug: '', inviteToken: '' };
 }
 
 function App() {
-  const [route, setRoute] = useState(() => parseRoutePath(window.location.pathname));
+  const [route, setRoute] = useState(() => {
+    const parsed = parseRoutePath(window.location.pathname);
+    if (parsed.inviteToken) {
+      saveStoredInviteToken(parsed.inviteToken);
+    }
+    return {
+      shareSlug: parsed.shareSlug,
+      inviteToken: parsed.inviteToken || readStoredInviteToken(),
+    };
+  });
 
   useEffect(() => {
-    const onPopState = () => setRoute(parseRoutePath(window.location.pathname));
+    const onPopState = () => {
+      const parsed = parseRoutePath(window.location.pathname);
+      if (parsed.inviteToken) {
+        saveStoredInviteToken(parsed.inviteToken);
+      }
+      setRoute({
+        shareSlug: parsed.shareSlug,
+        inviteToken: parsed.inviteToken || readStoredInviteToken(),
+      });
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -154,7 +195,7 @@ function App() {
         slug={route.shareSlug}
         onGoHome={() => {
           window.history.pushState({}, '', '/');
-          setRoute({ shareSlug: '', inviteToken: '' });
+          setRoute((prev) => ({ ...prev, shareSlug: '' }));
         }}
       />
     );
@@ -164,6 +205,7 @@ function App() {
     <MainApp
       initialInviteToken={route.inviteToken}
       onConsumeInviteToken={() => {
+        saveStoredInviteToken('');
         if (window.location.pathname.startsWith('/invite/')) {
           window.history.replaceState({}, '', '/');
         }
@@ -623,6 +665,18 @@ function MainApp({
     );
 
   const activePlanLimit = profile && planLimits ? planLimits[profile.plan] : null;
+
+  // Handle /invite/:token opened directly: prompt login when signed out, then open GroupsModal once signed in.
+  useEffect(() => {
+    if (!isSupabaseConfigured || !authReady || !initialInviteToken) return;
+    if (!authUser) {
+      setAuthModalMode('login');
+      return;
+    }
+    if (profile && activePlanLimit) {
+      setGroupsOpen(true);
+    }
+  }, [authReady, authUser, profile, activePlanLimit, initialInviteToken]);
 
   return (
     <main className="min-h-screen overflow-hidden">

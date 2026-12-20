@@ -66,6 +66,15 @@ export function formatCloudError(err: unknown, context: 'upload' | 'group' | 'ge
   const lower = message.toLowerCase();
 
   if (
+    err instanceof TypeError ||
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('load failed')
+  ) {
+    return 'Network request to Supabase failed. Refresh the page and verify you are signed in.';
+  }
+
+  if (
     context === 'upload' &&
     (lower.includes('storage') ||
       lower.includes('quota') ||
@@ -1161,17 +1170,35 @@ export async function createGroupInvite(
   return data;
 }
 
-export async function acceptGroupInvite(inviteToken: string): Promise<string | null> {
-  const supabase = requireSupabase();
-  const token = inviteToken.trim();
-  const { data, error } = await supabase.rpc('accept_group_invite', { p_token: token });
-  if (error) throw new Error(formatCloudError(error, 'group'));
-  if (typeof data === 'string') return data;
-  if (data && typeof data === 'object' && 'group_id' in data) {
-    const gid = (data as { group_id?: unknown }).group_id;
-    return typeof gid === 'string' ? gid : null;
+export function extractInviteToken(input: string): string {
+  let token = input.trim();
+  const marker = '/invite/';
+  const idx = token.indexOf(marker);
+  if (idx !== -1) {
+    token = token.slice(idx + marker.length);
   }
-  return null;
+  token = token.split('?')[0].split('#')[0].replace(/\/+$/, '').trim();
+  return token;
+}
+
+export async function acceptGroupInvite(input: string): Promise<string | null> {
+  const cleanToken = extractInviteToken(input);
+  if (!cleanToken) {
+    throw new Error('Please enter a valid group invite link or token.');
+  }
+  const supabase = requireSupabase();
+  try {
+    const { data, error } = await supabase.rpc('accept_group_invite', { p_token: cleanToken });
+    if (error) throw new Error(formatCloudError(error, 'group'));
+    if (typeof data === 'string') return data;
+    if (data && typeof data === 'object' && 'group_id' in data) {
+      const gid = (data as { group_id?: unknown }).group_id;
+      return typeof gid === 'string' ? gid : null;
+    }
+    return null;
+  } catch (err) {
+    throw new Error(formatCloudError(err, 'group'));
+  }
 }
 
 export type PublicShareResult =
