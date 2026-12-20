@@ -8,10 +8,12 @@ import {
   type CloudYearbookBundle,
   type EventCategory,
   type GroupInviteRow,
+  type GroupMemberProfile,
   type GroupMemberRow,
   type GroupMomentPhotoRow,
   type GroupMomentRow,
   type GroupMomentWithPhotos,
+  type GroupRole,
   type GroupWithRole,
   type Moment,
   type MomentPhotoRow,
@@ -988,6 +990,53 @@ export async function fetchGroupDetails(groupId: string): Promise<{
   if (invErr) throw new Error(formatCloudError(invErr));
 
   return { moments, invites: (invData ?? []) as GroupInviteRow[], signedUrls };
+}
+
+export async function fetchGroupMembers(groupId: string): Promise<{
+  members: GroupMemberProfile[];
+  avatarUrls: Record<string, string>;
+}> {
+  const supabase = requireSupabase();
+  try {
+    const { data, error } = await supabase.rpc('list_group_members', { p_group_id: groupId });
+    if (error) throw new Error(formatCloudError(error, 'group'));
+
+    const rows = Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
+    const members: GroupMemberProfile[] = rows
+      .map((raw) => {
+        const rawRole = String(raw.role ?? 'member').toLowerCase();
+        const role: GroupRole =
+          rawRole === 'owner' ? 'owner' : rawRole === 'admin' ? 'admin' : 'member';
+        return {
+          user_id: String(raw.user_id ?? raw.id ?? raw.member_id ?? ''),
+          role,
+          display_name: typeof raw.display_name === 'string' ? raw.display_name : null,
+          email: typeof raw.email === 'string' ? raw.email : null,
+          avatar_url: typeof raw.avatar_url === 'string' ? raw.avatar_url : null,
+          joined_at: typeof raw.joined_at === 'string' ? raw.joined_at : undefined,
+        };
+      })
+      .filter((m) => Boolean(m.user_id));
+
+    const avatarPaths = members
+      .map((m) => m.avatar_url ?? '')
+      .filter((path) => Boolean(path) && !path.startsWith('http://') && !path.startsWith('https://'));
+
+    const signed = await signStoragePaths(avatarPaths).catch(() => ({} as Record<string, string>));
+    const avatarUrls: Record<string, string> = {};
+    for (const m of members) {
+      if (!m.avatar_url) continue;
+      if (m.avatar_url.startsWith('http://') || m.avatar_url.startsWith('https://')) {
+        avatarUrls[m.avatar_url] = m.avatar_url;
+      } else if (signed[m.avatar_url]) {
+        avatarUrls[m.avatar_url] = signed[m.avatar_url];
+      }
+    }
+
+    return { members, avatarUrls };
+  } catch (err) {
+    throw new Error(formatCloudError(err, 'group'));
+  }
 }
 
 export async function createGroupMoment(

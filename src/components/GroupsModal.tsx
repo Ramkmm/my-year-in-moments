@@ -11,6 +11,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  User as UserIcon,
   Users,
   X,
 } from 'lucide-react';
@@ -21,6 +22,7 @@ import {
   createPrivateGroup,
   deleteGroupMoment,
   fetchGroupDetails,
+  fetchGroupMembers,
   fetchUserGroups,
   formatCloudError,
   removeGroupAvatar,
@@ -32,6 +34,7 @@ import {
   categoryLabel,
   type EventCategory,
   type GroupInviteRow,
+  type GroupMemberProfile,
   type GroupMomentWithPhotos,
   type GroupWithRole,
   type PlanLimitRow,
@@ -65,6 +68,8 @@ export function GroupsModal({
   const [groupMoments, setGroupMoments] = useState<GroupMomentWithPhotos[]>([]);
   const [invites, setInvites] = useState<GroupInviteRow[]>([]);
   const [momentPhotoUrls, setMomentPhotoUrls] = useState<Record<string, string>>({});
+  const [members, setMembers] = useState<GroupMemberProfile[]>([]);
+  const [memberAvatarUrls, setMemberAvatarUrls] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [error, setError] = useState('');
@@ -114,6 +119,11 @@ export function GroupsModal({
     [groups, userId]
   );
 
+  const memberById = useMemo(
+    () => new Map(members.map((m) => [m.user_id, m])),
+    [members]
+  );
+
   useEffect(() => {
     return () => {
       if (momentPhotoPreview) URL.revokeObjectURL(momentPhotoPreview);
@@ -151,16 +161,32 @@ export function GroupsModal({
       setGroupMoments([]);
       setInvites([]);
       setMomentPhotoUrls({});
+      setMembers([]);
+      setMemberAvatarUrls({});
       return;
     }
     setDetailsLoading(true);
     try {
-      const details = await fetchGroupDetails(groupId);
-      setGroupMoments(details.moments);
-      setInvites(details.invites);
-      setMomentPhotoUrls(details.signedUrls);
-    } catch (err) {
-      setError(formatCloudError(err, 'group'));
+      const [detailsRes, membersRes] = await Promise.allSettled([
+        fetchGroupDetails(groupId),
+        fetchGroupMembers(groupId),
+      ]);
+
+      if (detailsRes.status === 'fulfilled') {
+        setGroupMoments(detailsRes.value.moments);
+        setInvites(detailsRes.value.invites);
+        setMomentPhotoUrls(detailsRes.value.signedUrls);
+      } else {
+        setError(formatCloudError(detailsRes.reason, 'group'));
+      }
+
+      if (membersRes.status === 'fulfilled') {
+        setMembers(membersRes.value.members);
+        setMemberAvatarUrls(membersRes.value.avatarUrls);
+      } else {
+        setMembers([]);
+        setMemberAvatarUrls({});
+      }
     } finally {
       setDetailsLoading(false);
     }
@@ -740,6 +766,34 @@ export function GroupsModal({
                   </form>
 
                   <div className="groups-section-title" style={{ marginTop: 18 }}>
+                    Members ({members.length})
+                  </div>
+                  {detailsLoading && members.length === 0 ? (
+                    <p className="groups-muted">Loading members...</p>
+                  ) : members.length === 0 ? (
+                    <p className="groups-muted">Member roster unavailable.</p>
+                  ) : (
+                    <div className="group-members-list">
+                      {members.map((m) => {
+                        const avatarSrc = m.avatar_url ? memberAvatarUrls[m.avatar_url] ?? '' : '';
+                        const nameLabel = m.display_name || m.email || 'Member';
+                        return (
+                          <div className="group-member-chip" key={m.user_id}>
+                            <div className="group-member-avatar">
+                              {avatarSrc ? <img src={avatarSrc} alt="" /> : <UserIcon size={13} />}
+                            </div>
+                            <div className="group-member-info">
+                              <strong>{nameLabel}</strong>
+                              {m.display_name && m.email && <span>{m.email}</span>}
+                            </div>
+                            <em className={`group-member-role role-${m.role}`}>{m.role.toUpperCase()}</em>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="groups-section-title" style={{ marginTop: 18 }}>
                     Group moments ({groupMoments.length})
                   </div>
                   {detailsLoading ? (
@@ -752,9 +806,21 @@ export function GroupsModal({
                         const { moment, photos } = item;
                         const url = photos[0]?.storage_path ? momentPhotoUrls[photos[0].storage_path] ?? '' : '';
                         const canDelete = isSelectedOwner || moment.author_id === userId;
+                        const author = memberById.get(moment.author_id);
+                        const authorLabel =
+                          author?.display_name ||
+                          author?.email ||
+                          (moment.author_id === userId ? profile.display_name || profile.email : 'Group member');
+                        const authorAvatarSrc =
+                          author?.avatar_url ? memberAvatarUrls[author.avatar_url] ?? '' : '';
                         return (
                           <article className="group-shared-card" key={moment.id}>
-                            <PhotoSurface src={url} alt={moment.title} className="group-shared-thumb" />
+                            <PhotoSurface
+                              key={url || moment.id}
+                              src={url}
+                              alt={moment.title}
+                              className="group-shared-thumb"
+                            />
                             <div className="group-shared-body">
                               <div className="group-shared-top">
                                 <div className="group-shared-meta">
@@ -780,6 +846,12 @@ export function GroupsModal({
                                 )}
                               </div>
                               <h4>{moment.title}</h4>
+                              <div className="group-moment-author">
+                                <span className="group-author-avatar">
+                                  {authorAvatarSrc ? <img src={authorAvatarSrc} alt="" /> : <UserIcon size={10} />}
+                                </span>
+                                <span>Shared by {authorLabel}</span>
+                              </div>
                               {moment.story && <p>{moment.story}</p>}
                             </div>
                           </article>

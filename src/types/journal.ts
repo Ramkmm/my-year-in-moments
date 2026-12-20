@@ -237,6 +237,15 @@ export type GroupWithRole = PrivateGroupRow & {
   role: GroupRole;
 };
 
+export type GroupMemberProfile = {
+  user_id: string;
+  role: GroupRole;
+  display_name: string | null;
+  email: string | null;
+  avatar_url: string | null;
+  joined_at?: string;
+};
+
 export function pad2(n: number): string {
   return String(Math.max(0, n)).padStart(2, '0');
 }
