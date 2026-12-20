@@ -182,3 +182,30 @@
 @media(max-width:780px){
   .groups-grid{grid-template-columns:1fr}
 }
+
+
+.nav-avatar-thumb{width:16px;height:16px;border-radius:50%;object-fit:cover;display:block}
+.groups-top-tabs{margin-bottom:14px}
+.groups-create-join-grid{display:grid;grid-template-columns:1fr 1fr;gap:22px;margin-top:10px}
+.profile-modal{width:min(540px,100%)}
+.profile-avatar-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.profile-avatar-circle{width:64px;height:64px;border-radius:50%;background:#e4dce9;color:#52465e;display:grid;place-items:center;overflow:hidden;flex-shrink:0;border:1px solid #cfc4da}
+.profile-avatar-circle img{width:100%;height:100%;object-fit:cover}
+.profile-avatar-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.profile-dates-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.profile-occasions{display:flex;flex-direction:column;gap:8px;padding-top:4px}
+.profile-occasions-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:10px;color:#5c5363}
+.profile-occasions-list{display:flex;flex-direction:column;gap:8px}
+.profile-occasion-row{display:grid;grid-template-columns:1fr 140px auto;gap:8px;align-items:center}
+.profile-notify-box{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px;border:1px solid #d5cdd9;background:#faf8f4;margin-top:4px}
+.profile-notify-box.locked{background:#f1ebf6;border-color:#d8cde4}
+.profile-notify-box strong{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#211c25}
+.profile-notify-box p{margin:4px 0 0;font-size:11px;color:#685e70;line-height:1.45}
+.notify-switch{min-width:56px;padding:7px 12px;border:1px solid #b8adc4;border-radius:999px;background:#e5dfe8;color:#3d3247;font-size:11px;font-weight:700;cursor:pointer}
+.notify-switch.on{background:#211c25;color:#f1ede7;border-color:#211c25}
+.notify-locked-badge{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:999px;background:#e4d9f1;color:#4f3c68;font-size:10px;font-weight:700;white-space:nowrap}
+
+@media(max-width:650px){
+  .groups-create-join-grid,.profile-dates-grid{grid-template-columns:1fr}
+  .profile-occasion-row{grid-template-columns:1fr 1fr auto}
+}

@@ -32,6 +32,7 @@ import {
   Sun,
   Trash2,
   Upload,
+  User as UserIcon,
   UserPlus,
   Users,
   X,
@@ -40,6 +41,7 @@ import {
 import { AuthModal } from './components/AuthModal';
 import { GroupsModal } from './components/GroupsModal';
 import { EditorThumb, GalleryThumb, PhotoSurface } from './components/PhotoSurface';
+import { ProfileModal } from './components/ProfileModal';
 import { ShareControls } from './components/ShareControls';
 import { ShareView } from './components/ShareView';
 import {
@@ -52,6 +54,7 @@ import {
   formatCloudError,
   importLocalStoryToCloud,
   saveCloudYearbook,
+  signAvatarUrl,
   toggleYearbookPublicShare,
   type PendingCloudUpload,
 } from './lib/cloudStore';
@@ -84,6 +87,7 @@ import {
   type PlanLimitRow,
   type PlanTier,
   type ProfileRow,
+  type ShareableChapterOption,
   type Stat,
   type Story,
 } from './types/journal';
@@ -204,6 +208,8 @@ function MainApp({
   // Modals & UI state
   const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(null);
   const [groupsOpen, setGroupsOpen] = useState<boolean>(false);
+  const [profileOpen, setProfileOpen] = useState<boolean>(false);
+  const [avatarSignedUrl, setAvatarSignedUrl] = useState<string>('');
   const [newYearbookOpen, setNewYearbookOpen] = useState<boolean>(false);
   const [newYbTitle, setNewYbTitle] = useState<string>('');
   const [newYbYear, setNewYbYear] = useState<string>('2026');
@@ -266,7 +272,9 @@ function MainApp({
         fetchProfileAndLimits(user.id),
         fetchUserYearbooks(user.id),
       ]);
+      const signedAvatar = await signAvatarUrl(prof.avatar_url).catch(() => '');
       setProfile(prof);
+      setAvatarSignedUrl(signedAvatar);
       setPlanLimits(limits);
       setCloudBundles(bundles);
       setCloudSignedUrls(signedUrls);
@@ -330,6 +338,7 @@ function MainApp({
       if (event === 'SIGNED_OUT' || !nextUser) {
         // Strictly clear all authenticated state & signed URLs from memory on logout.
         setProfile(null);
+        setAvatarSignedUrl('');
         setPlanLimits(null);
         setCloudBundles([]);
         setActiveYearbookId('');
@@ -337,6 +346,7 @@ function MainApp({
         setPendingLocalDraft(null);
         setMigrationDismissed(false);
         setGroupsOpen(false);
+        setProfileOpen(false);
         setEditorOpen(false);
         setIsFullscreen(false);
         setNewYearbookOpen(false);
@@ -614,7 +624,21 @@ function MainApp({
     );
 
   const activePlanLimit = profile && planLimits ? planLimits[profile.plan] : null;
-  const allUserChapters = useMemo(() => cloudBundles.flatMap((b) => b.chapters), [cloudBundles]);
+  const shareableChapters = useMemo<ShareableChapterOption[]>(() => {
+    const seen = new Map<string, ShareableChapterOption>();
+    for (const bundle of cloudBundles) {
+      for (const ch of bundle.chapters) {
+        if (!seen.has(ch.id)) {
+          seen.set(ch.id, {
+            chapter: ch,
+            yearbookTitle: bundle.yearbook.title,
+            yearbookYear: bundle.yearbook.year,
+          });
+        }
+      }
+    }
+    return Array.from(seen.values());
+  }, [cloudBundles]);
 
   return (
     <main className="min-h-screen overflow-hidden">
@@ -658,6 +682,14 @@ function MainApp({
               <button type="button" className="nav-auth-btn" onClick={() => setGroupsOpen(true)}>
                 <Users size={13} /> Groups
               </button>
+              <button type="button" className="nav-auth-btn" onClick={() => setProfileOpen(true)}>
+                {avatarSignedUrl ? (
+                  <img src={avatarSignedUrl} alt="" className="nav-avatar-thumb" />
+                ) : (
+                  <UserIcon size={13} />
+                )}{' '}
+                Profile
+              </button>
               <button type="button" className="nav-auth-btn" onClick={() => void handleSignOut()}>
                 <LogOut size={13} /> Log out
               </button>
@@ -675,6 +707,9 @@ function MainApp({
             <>
               <button type="button" className="mobile-edit-pill" onClick={() => setGroupsOpen(true)}>
                 <Users size={12} /> Groups
+              </button>
+              <button type="button" className="mobile-edit-pill" onClick={() => setProfileOpen(true)} aria-label="Profile">
+                <UserIcon size={12} />
               </button>
               <button type="button" className="mobile-edit-pill" onClick={() => void handleSignOut()}>
                 <LogOut size={12} />
@@ -1421,10 +1456,30 @@ function MainApp({
             userId={authUser.id}
             profile={profile}
             planLimit={activePlanLimit}
-            userChapters={allUserChapters}
+            shareableChapters={shareableChapters}
             initialInviteToken={initialInviteToken}
             onClose={() => setGroupsOpen(false)}
             onConsumeInviteToken={onConsumeInviteToken}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {profileOpen && authUser && profile && activePlanLimit && (
+          <ProfileModal
+            profile={profile}
+            planLimit={activePlanLimit}
+            initialAvatarSignedUrl={avatarSignedUrl}
+            onClose={() => setProfileOpen(false)}
+            onSaved={(updated, updatedAvatarUrl) => {
+              setProfile(updated);
+              setAvatarSignedUrl(updatedAvatarUrl);
+              setProfileOpen(false);
+              showSaveNotice('Profile updated.');
+              void fetchProfileAndLimits(authUser.id)
+                .then(({ profile: refreshed }) => setProfile(refreshed))
+                .catch(() => {});
+            }}
           />
         )}
       </AnimatePresence>

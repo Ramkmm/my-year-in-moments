@@ -14,6 +14,7 @@ import {
   type Moment,
   type MomentPhotoRow,
   type MomentScope,
+  type OtherOccasion,
   type PlanLimitRow,
   type PlanTier,
   type PrivateGroupRow,
@@ -32,6 +33,26 @@ import {
 import { requireSupabase } from './supabase';
 
 const BUCKET = 'moments';
+const PROFILE_SELECT =
+  'id, email, display_name, avatar_url, date_of_birth, marriage_anniversary, other_occasions, group_notifications_enabled, plan, storage_used_bytes, created_at, updated_at';
+
+function normalizeProfileRow(raw: ProfileRow): ProfileRow {
+  const rawOccasions = Array.isArray(raw.other_occasions) ? raw.other_occasions : [];
+  const other_occasions: OtherOccasion[] = rawOccasions
+    .filter((item): item is OtherOccasion => typeof item === 'object' && item !== null)
+    .map((item) => ({
+      label: typeof item.label === 'string' ? item.label : '',
+      date: typeof item.date === 'string' ? item.date : '',
+    }));
+
+  return {
+    ...raw,
+    date_of_birth: raw.date_of_birth ?? null,
+    marriage_anniversary: raw.marriage_anniversary ?? null,
+    other_occasions,
+    group_notifications_enabled: Boolean(raw.group_notifications_enabled),
+  };
+}
 
 export function formatCloudError(err: unknown, context: 'upload' | 'group' | 'general' = 'general'): string {
   const message =
@@ -116,7 +137,7 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
 
   let { data: profile, error: profileErr } = await supabase
     .from('profiles')
-    .select('id, email, display_name, avatar_url, plan, storage_used_bytes, created_at, updated_at')
+    .select(PROFILE_SELECT)
     .eq('id', userId)
     .maybeSingle<ProfileRow>();
 
@@ -125,7 +146,7 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
     await new Promise((r) => setTimeout(r, 450));
     const retry = await supabase
       .from('profiles')
-      .select('id, email, display_name, avatar_url, plan, storage_used_bytes, created_at, updated_at')
+      .select(PROFILE_SELECT)
       .eq('id', userId)
       .maybeSingle<ProfileRow>();
     profile = retry.data;
@@ -136,6 +157,8 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
   if (!profile) {
     throw new Error('User profile row was not found. Ensure the Supabase signup trigger is active.');
   }
+
+  profile = normalizeProfileRow(profile);
 
   const { data: limitsData, error: limitsErr } = await supabase
     .from('plan_limits')
@@ -155,6 +178,94 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
   }
 
   return { profile, planLimits: fallbackLimits };
+}
+
+export async function signAvatarUrl(avatarUrl: string | null): Promise<string> {
+  if (!avatarUrl) return '';
+  if (avatarUrl.startsWith('http://') || avatarUrl.startsWith('https://') || avatarUrl.startsWith('blob:')) {
+    return avatarUrl;
+  }
+  const signed = await signStoragePaths([avatarUrl]);
+  return signed[avatarUrl] ?? '';
+}
+
+export async function uploadProfileAvatar(
+  userId: string,
+  file: Blob,
+  originalName?: string,
+  previousAvatarUrl?: string | null
+): Promise<{ storagePath: string; signedUrl: string }> {
+  const supabase = requireSupabase();
+  const buffer = await file.arrayBuffer();
+  const mimeType = file.type || 'image/jpeg';
+  const blob = new Blob([buffer], { type: mimeType });
+  const ext = extensionForMime(mimeType, originalName);
+  const uniqueName = `${crypto.randomUUID()}.${ext}`;
+  const storagePath = `${userId}/profile/${uniqueName}`;
+
+  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
+    contentType: mimeType,
+    upsert: false,
+  });
+
+  if (uploadErr) {
+    throw new Error(formatCloudError(uploadErr, 'upload'));
+  }
+
+  // Remove previous profile photo object in moments bucket if replaced.
+  if (previousAvatarUrl && previousAvatarUrl.startsWith(`${userId}/profile/`)) {
+    await supabase.storage.from(BUCKET).remove([previousAvatarUrl]).catch(() => {});
+  }
+
+  const signedUrl = await signAvatarUrl(storagePath);
+  return { storagePath, signedUrl };
+}
+
+export async function removeProfileAvatarObject(userId: string, avatarPath: string | null): Promise<void> {
+  if (!avatarPath || !avatarPath.startsWith(`${userId}/profile/`)) return;
+  const supabase = requireSupabase();
+  await supabase.storage.from(BUCKET).remove([avatarPath]).catch(() => {});
+}
+
+export async function updateUserProfile(
+  userId: string,
+  plan: PlanTier,
+  payload: {
+    display_name: string | null;
+    avatar_url: string | null;
+    date_of_birth: string | null;
+    marriage_anniversary: string | null;
+    other_occasions: OtherOccasion[];
+    group_notifications_enabled: boolean;
+  }
+): Promise<ProfileRow> {
+  const supabase = requireSupabase();
+  const sanitizedOccasions = payload.other_occasions
+    .map((item) => ({ label: item.label.trim(), date: item.date.trim() }))
+    .filter((item) => item.label || item.date);
+
+  const updateFields: Record<string, unknown> = {
+    display_name: payload.display_name?.trim() || null,
+    avatar_url: payload.avatar_url || null,
+    date_of_birth: payload.date_of_birth?.trim() || null,
+    marriage_anniversary: payload.marriage_anniversary?.trim() || null,
+    other_occasions: sanitizedOccasions,
+  };
+
+  if (plan === 'pro' || plan === 'prime') {
+    updateFields.group_notifications_enabled = Boolean(payload.group_notifications_enabled);
+  }
+
+  // Never update plan or storage_used_bytes from the client.
+  const { data, error } = await supabase
+    .from('profiles')
+    .update(updateFields)
+    .eq('id', userId)
+    .select(PROFILE_SELECT)
+    .single<ProfileRow>();
+
+  if (error || !data) throw new Error(formatCloudError(error));
+  return normalizeProfileRow(data);
 }
 
 export async function fetchUserYearbooks(userId: string): Promise<{
@@ -711,16 +822,7 @@ export async function createPrivateGroup(
     throw new Error(formatCloudError(groupErr, 'group'));
   }
 
-  // Insert owner membership if no DB trigger already added it (ignore 23505 duplicate key).
-  const { error: memErr } = await supabase.from('group_members').insert({
-    group_id: group.id,
-    user_id: userId,
-    role: 'owner',
-  });
-  if (memErr && memErr.code !== '23505') {
-    throw new Error(formatCloudError(memErr, 'group'));
-  }
-
+  // Database trigger on_private_group_created automatically inserts (group_id, owner_id, 'owner') into group_members.
   return group;
 }
 
@@ -834,31 +936,17 @@ export async function createGroupInvite(
   return data;
 }
 
-export async function acceptGroupInvite(inviteToken: string, userId: string): Promise<string> {
+export async function acceptGroupInvite(inviteToken: string): Promise<string | null> {
   const supabase = requireSupabase();
-  const { data: invite, error: invErr } = await supabase
-    .from('group_invites')
-    .select('id, group_id, invited_email, status, expires_at')
-    .eq('invite_token', inviteToken.trim())
-    .maybeSingle<Pick<GroupInviteRow, 'id' | 'group_id' | 'invited_email' | 'status' | 'expires_at'>>();
-
-  if (invErr) throw new Error(formatCloudError(invErr, 'group'));
-  if (!invite) throw new Error('Invite link is invalid or has already expired.');
-  if (invite.expires_at && new Date(invite.expires_at).getTime() < Date.now()) {
-    throw new Error('This group invite link has expired.');
+  const token = inviteToken.trim();
+  const { data, error } = await supabase.rpc('accept_group_invite', { p_token: token });
+  if (error) throw new Error(formatCloudError(error, 'group'));
+  if (typeof data === 'string') return data;
+  if (data && typeof data === 'object' && 'group_id' in data) {
+    const gid = (data as { group_id?: unknown }).group_id;
+    return typeof gid === 'string' ? gid : null;
   }
-
-  const { error: memErr } = await supabase.from('group_members').insert({
-    group_id: invite.group_id,
-    user_id: userId,
-    role: 'member',
-  });
-  if (memErr && memErr.code !== '23505') {
-    throw new Error(formatCloudError(memErr, 'group'));
-  }
-
-  await supabase.from('group_invites').update({ status: 'accepted' }).eq('id', invite.id);
-  return invite.group_id;
+  return null;
 }
 
 export type PublicShareResult =

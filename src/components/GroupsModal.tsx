@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
 import { Check, Copy, Lock, Mail, Plus, Share2, Sparkles, Users, X } from 'lucide-react';
 import {
@@ -15,12 +15,12 @@ import {
   EVENT_CATEGORIES,
   categoryLabel,
   pad2,
-  type ChapterRow,
   type EventCategory,
   type GroupInviteRow,
   type GroupWithRole,
   type PlanLimitRow,
   type ProfileRow,
+  type ShareableChapterOption,
   type SharedGroupChapter,
 } from '../types/journal';
 import { PhotoSurface } from './PhotoSurface';
@@ -29,7 +29,7 @@ export function GroupsModal({
   userId,
   profile,
   planLimit,
-  userChapters,
+  shareableChapters,
   initialInviteToken,
   onClose,
   onConsumeInviteToken,
@@ -37,11 +37,14 @@ export function GroupsModal({
   userId: string;
   profile: ProfileRow;
   planLimit: PlanLimitRow;
-  userChapters: ChapterRow[];
+  shareableChapters: ShareableChapterOption[];
   initialInviteToken: string;
   onClose: () => void;
   onConsumeInviteToken: () => void;
 }) {
+  const [activeTab, setActiveTab] = useState<'my_groups' | 'create_join'>(
+    initialInviteToken ? 'create_join' : 'my_groups'
+  );
   const [groups, setGroups] = useState<GroupWithRole[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<string>('');
   const [shares, setShares] = useState<SharedGroupChapter[]>([]);
@@ -66,6 +69,25 @@ export function GroupsModal({
   // Accept invite state
   const [joinToken, setJoinToken] = useState(initialInviteToken);
   const [joining, setJoining] = useState(false);
+
+  const deduplicatedChapters = useMemo(() => {
+    const byId = new Map<string, ShareableChapterOption>();
+    for (const opt of shareableChapters) {
+      if (!byId.has(opt.chapter.id)) {
+        byId.set(opt.chapter.id, opt);
+      }
+    }
+    return Array.from(byId.values());
+  }, [shareableChapters]);
+
+  const ownedGroups = useMemo(
+    () => groups.filter((g) => g.role === 'owner' || g.owner_id === userId),
+    [groups, userId]
+  );
+  const joinedGroups = useMemo(
+    () => groups.filter((g) => g.role !== 'owner' && g.owner_id !== userId),
+    [groups, userId]
+  );
 
   const loadGroups = async (preferId?: string) => {
     setLoading(true);
@@ -141,6 +163,7 @@ export function GroupsModal({
       setGroupName('');
       setGroupDesc('');
       setNotice(`Created private group "${created.name}".`);
+      setActiveTab('my_groups');
       await loadGroups(created.id);
     } catch (err) {
       setError(formatCloudError(err, 'group'));
@@ -193,11 +216,12 @@ export function GroupsModal({
     setJoining(true);
     try {
       const cleanToken = joinToken.includes('/invite/') ? joinToken.split('/invite/').pop() ?? '' : joinToken;
-      const groupId = await acceptGroupInvite(cleanToken, userId);
+      const groupId = await acceptGroupInvite(cleanToken);
       setJoinToken('');
       onConsumeInviteToken();
       setNotice('Joined private group!');
-      await loadGroups(groupId);
+      setActiveTab('my_groups');
+      await loadGroups(groupId ?? undefined);
     } catch (err) {
       setError(formatCloudError(err, 'group'));
     } finally {
@@ -250,6 +274,27 @@ export function GroupsModal({
           </button>
         </div>
 
+        <div className="auth-tabs groups-top-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'my_groups'}
+            className={activeTab === 'my_groups' ? 'active' : ''}
+            onClick={() => setActiveTab('my_groups')}
+          >
+            My Groups ({groups.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'create_join'}
+            className={activeTab === 'create_join' ? 'active' : ''}
+            onClick={() => setActiveTab('create_join')}
+          >
+            Create &amp; Join
+          </button>
+        </div>
+
         {error && (
           <p className="editor-error" role="alert">
             {error}
@@ -261,196 +306,250 @@ export function GroupsModal({
           </p>
         )}
 
-        <div className="groups-grid">
-          <div className="groups-sidebar">
-            <div className="groups-section-title">Create a private group</div>
-            {!canCreate && (
-              <div className="upgrade-callout">
-                <Lock size={14} />
-                <span>
-                  Free plan accounts cannot create private groups. Upgrade to <strong>Pro</strong> or{' '}
-                  <strong>Prime</strong> to create up to {planLimit.max_private_groups || 5}+ circles.
-                </span>
-              </div>
-            )}
-            <form className="group-form" onSubmit={(e) => void handleCreateGroup(e)}>
-              <input
-                type="text"
-                placeholder="Group name (e.g. Goa 2026 Crew)"
-                value={groupName}
-                onChange={(e) => setGroupName(e.target.value)}
-              />
-              <input
-                type="text"
-                placeholder="Short description"
-                value={groupDesc}
-                onChange={(e) => setGroupDesc(e.target.value)}
-              />
-              <select
-                aria-label="Group category"
-                value={groupCategory}
-                onChange={(e) => setGroupCategory(e.target.value as EventCategory)}
-              >
-                {EVENT_CATEGORIES.map((cat) => (
-                  <option key={cat.value} value={cat.value}>
-                    {cat.label}
-                  </option>
-                ))}
-              </select>
-              <button type="submit" className="button button-dark" disabled={creating}>
-                <Plus size={14} /> {creating ? 'Creating...' : 'Create group'}
-              </button>
-            </form>
-
-            <div className="groups-section-title" style={{ marginTop: 18 }}>
-              Join via invite token
+        {activeTab === 'create_join' ? (
+          <div className="groups-create-join-grid">
+            <div>
+              <div className="groups-section-title">Create a private group</div>
+              {!canCreate && (
+                <div className="upgrade-callout">
+                  <Lock size={14} />
+                  <span>
+                    Free plan accounts cannot create private groups. Upgrade to <strong>Pro</strong> or{' '}
+                    <strong>Prime</strong> to create up to {planLimit.max_private_groups || 5}+ circles.
+                  </span>
+                </div>
+              )}
+              <form className="group-form" onSubmit={(e) => void handleCreateGroup(e)}>
+                <input
+                  type="text"
+                  placeholder="Group name (e.g. Class of 2018 or Goa Crew)"
+                  value={groupName}
+                  onChange={(e) => setGroupName(e.target.value)}
+                />
+                <input
+                  type="text"
+                  placeholder="Short description"
+                  value={groupDesc}
+                  onChange={(e) => setGroupDesc(e.target.value)}
+                />
+                <select
+                  aria-label="Group category"
+                  value={groupCategory}
+                  onChange={(e) => setGroupCategory(e.target.value as EventCategory)}
+                >
+                  {EVENT_CATEGORIES.map((cat) => (
+                    <option key={cat.value} value={cat.value}>
+                      {cat.label}
+                    </option>
+                  ))}
+                </select>
+                <button type="submit" className="button button-dark" disabled={creating}>
+                  <Plus size={14} /> {creating ? 'Creating...' : 'Create group'}
+                </button>
+              </form>
             </div>
-            <form className="group-invite-join" onSubmit={(e) => void handleAcceptInvite(e)}>
-              <input
-                type="text"
-                placeholder="Paste invite link or token"
-                value={joinToken}
-                onChange={(e) => setJoinToken(e.target.value)}
-              />
-              <button type="submit" className="share-chip" disabled={joining}>
-                {joining ? 'Joining...' : 'Join'}
-              </button>
-            </form>
 
-            <div className="groups-section-title" style={{ marginTop: 18 }}>
-              Your groups ({groups.length})
+            <div>
+              <div className="groups-section-title">Join via invite link or token</div>
+              <p className="groups-muted" style={{ marginBottom: 10 }}>
+                Paste the invite link or token shared by a group owner to join their private circle.
+              </p>
+              <form className="group-invite-join" onSubmit={(e) => void handleAcceptInvite(e)}>
+                <input
+                  type="text"
+                  placeholder="Paste invite link or token"
+                  value={joinToken}
+                  onChange={(e) => setJoinToken(e.target.value)}
+                />
+                <button type="submit" className="button button-dark" disabled={joining}>
+                  {joining ? 'Joining...' : 'Join group'}
+                </button>
+              </form>
             </div>
-            {loading ? (
-              <p className="groups-muted">Loading groups...</p>
-            ) : groups.length === 0 ? (
-              <p className="groups-muted">No groups yet.</p>
-            ) : (
-              <div className="groups-list">
-                {groups.map((g) => (
+          </div>
+        ) : (
+          <div className="groups-grid">
+            <div className="groups-sidebar">
+              {loading ? (
+                <p className="groups-muted">Loading groups...</p>
+              ) : groups.length === 0 ? (
+                <div className="groups-empty" style={{ padding: 20 }}>
+                  <p>You have no groups yet.</p>
                   <button
                     type="button"
-                    key={g.id}
-                    className={`group-list-item ${g.id === selectedGroupId ? 'active' : ''}`}
-                    onClick={() => setSelectedGroupId(g.id)}
+                    className="button button-dark"
+                    onClick={() => setActiveTab('create_join')}
                   >
-                    <strong>{g.name}</strong>
-                    <span>
-                      {categoryLabel(g.category)} · {g.role}
-                    </span>
+                    Create or join a group
                   </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="groups-main">
-            {!selectedGroup ? (
-              <div className="groups-empty">
-                <Sparkles size={18} />
-                <p>Select or create a group to share chapters, view group memories, and send invite links.</p>
-              </div>
-            ) : (
-              <>
-                <div className="group-detail-head">
-                  <div>
-                    <h3>{selectedGroup.name}</h3>
-                    {selectedGroup.description && <p>{selectedGroup.description}</p>}
-                  </div>
-                  <span className="group-role-badge">{selectedGroup.role.toUpperCase()}</span>
                 </div>
-
-                <div className="groups-section-title">Share your chapters into {selectedGroup.name}</div>
-                {userChapters.length === 0 ? (
-                  <p className="groups-muted">Create chapters in your yearbook first to share them here.</p>
-                ) : (
-                  <div className="group-share-picker">
-                    {userChapters.map((ch) => {
-                      const isShared = sharedChapterIds.has(ch.id);
-                      return (
+              ) : (
+                <>
+                  <div className="groups-section-title">Owned Groups ({ownedGroups.length})</div>
+                  {ownedGroups.length === 0 ? (
+                    <p className="groups-muted">No owned groups.</p>
+                  ) : (
+                    <div className="groups-list">
+                      {ownedGroups.map((g) => (
                         <button
                           type="button"
-                          key={ch.id}
-                          className={`group-chapter-chip ${isShared ? 'shared' : ''}`}
-                          onClick={() => void handleToggleShare(ch.id, isShared)}
+                          key={g.id}
+                          className={`group-list-item ${g.id === selectedGroupId ? 'active' : ''}`}
+                          onClick={() => setSelectedGroupId(g.id)}
                         >
-                          <Share2 size={12} />
+                          <strong>{g.name}</strong>
                           <span>
-                            {pad2(ch.chapter_number)} · {ch.title}
+                            {categoryLabel(g.category)} · {g.role}
                           </span>
-                          <em>{isShared ? 'Shared ✓' : 'Share'}</em>
                         </button>
-                      );
-                    })}
-                  </div>
-                )}
+                      ))}
+                    </div>
+                  )}
 
-                <div className="groups-section-title" style={{ marginTop: 18 }}>
-                  Chapters shared in this group
-                </div>
-                {detailsLoading ? (
-                  <p className="groups-muted">Loading shared chapters...</p>
-                ) : shares.length === 0 ? (
-                  <p className="groups-muted">No chapters shared into this group yet.</p>
-                ) : (
-                  <div className="group-shared-feed">
-                    {shares.map(({ chapter, photos }) => {
-                      const url = photos[0]?.storage_path ? signedUrls[photos[0].storage_path] ?? '' : '';
-                      return (
-                        <article className="group-shared-card" key={chapter.id}>
-                          <PhotoSurface src={url} alt={chapter.title} className="group-shared-thumb" />
-                          <div>
-                            <div className="group-shared-meta">
-                              {categoryLabel(chapter.category)}
-                              {chapter.happened_on ? ` · ${chapter.happened_on}` : ''}
-                            </div>
-                            <h4>{chapter.title}</h4>
-                            {chapter.story && <p>{chapter.story}</p>}
-                          </div>
-                        </article>
-                      );
-                    })}
+                  <div className="groups-section-title" style={{ marginTop: 18 }}>
+                    Joined Groups ({joinedGroups.length})
                   </div>
-                )}
-
-                <div className="groups-section-title" style={{ marginTop: 18 }}>
-                  Invite members
-                </div>
-                <form className="group-invite-join" onSubmit={(e) => void handleSendInvite(e)}>
-                  <input
-                    type="email"
-                    placeholder="friend@example.com"
-                    value={inviteEmail}
-                    onChange={(e) => setInviteEmail(e.target.value)}
-                    required
-                  />
-                  <button type="submit" className="button button-dark" disabled={inviting}>
-                    <Mail size={13} /> {inviting ? 'Sending...' : 'Create invite'}
-                  </button>
-                </form>
-                {invites.length > 0 && (
-                  <div className="invites-list">
-                    {invites.map((inv) => (
-                      <div className="invite-row" key={inv.id}>
-                        <div>
-                          <strong>{inv.invited_email}</strong>
-                          <span>{inv.status}</span>
-                        </div>
+                  {joinedGroups.length === 0 ? (
+                    <p className="groups-muted">No joined groups yet.</p>
+                  ) : (
+                    <div className="groups-list">
+                      {joinedGroups.map((g) => (
                         <button
                           type="button"
-                          className="share-chip"
-                          onClick={() => void copyInviteLink(inv.invite_token)}
+                          key={g.id}
+                          className={`group-list-item ${g.id === selectedGroupId ? 'active' : ''}`}
+                          onClick={() => setSelectedGroupId(g.id)}
                         >
-                          {copiedToken === inv.invite_token ? <Check size={12} /> : <Copy size={12} />}
-                          {copiedToken === inv.invite_token ? 'Copied link' : 'Copy invite link'}
+                          <strong>{g.name}</strong>
+                          <span>
+                            {categoryLabel(g.category)} · {g.role}
+                          </span>
                         </button>
-                      </div>
-                    ))}
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="groups-main">
+              {!selectedGroup ? (
+                <div className="groups-empty">
+                  <Sparkles size={18} />
+                  <p>
+                    Select a group to view its shared chapters, share chapters from your yearbooks, or invite
+                    members. Group chapters stay completely separate from your personal timeline.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="group-detail-head">
+                    <div>
+                      <h3>{selectedGroup.name}</h3>
+                      {selectedGroup.description && <p>{selectedGroup.description}</p>}
+                    </div>
+                    <span className="group-role-badge">
+                      {categoryLabel(selectedGroup.category)} · {selectedGroup.role.toUpperCase()}
+                    </span>
                   </div>
-                )}
-              </>
-            )}
+
+                  <div className="groups-section-title">Share your chapters into {selectedGroup.name}</div>
+                  {deduplicatedChapters.length === 0 ? (
+                    <p className="groups-muted">Create chapters in your yearbook first to share them here.</p>
+                  ) : (
+                    <div className="group-share-picker">
+                      {deduplicatedChapters.map(({ chapter: ch, yearbookTitle, yearbookYear }) => {
+                        const isShared = sharedChapterIds.has(ch.id);
+                        return (
+                          <button
+                            type="button"
+                            key={ch.id}
+                            className={`group-chapter-chip ${isShared ? 'shared' : ''}`}
+                            onClick={() => void handleToggleShare(ch.id, isShared)}
+                          >
+                            <Share2 size={12} />
+                            <span>
+                              {yearbookTitle} ({yearbookYear}) · {pad2(ch.chapter_number)} · {ch.title}
+                            </span>
+                            <em>{isShared ? 'Shared ✓' : 'Share'}</em>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="groups-section-title" style={{ marginTop: 18 }}>
+                    Chapters shared in {selectedGroup.name}
+                  </div>
+                  {detailsLoading ? (
+                    <p className="groups-muted">Loading shared chapters...</p>
+                  ) : shares.length === 0 ? (
+                    <p className="groups-muted">No chapters shared into this group yet.</p>
+                  ) : (
+                    <div className="group-shared-feed">
+                      {shares.map(({ chapter, photos }) => {
+                        const url = photos[0]?.storage_path ? signedUrls[photos[0].storage_path] ?? '' : '';
+                        return (
+                          <article className="group-shared-card" key={chapter.id}>
+                            <PhotoSurface src={url} alt={chapter.title} className="group-shared-thumb" />
+                            <div>
+                              <div className="group-shared-meta">
+                                {categoryLabel(chapter.category)}
+                                {chapter.happened_on ? ` · ${chapter.happened_on}` : ''}
+                              </div>
+                              <h4>{chapter.title}</h4>
+                              {chapter.story && <p>{chapter.story}</p>}
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {(selectedGroup.role === 'owner' || selectedGroup.role === 'admin') && (
+                    <>
+                      <div className="groups-section-title" style={{ marginTop: 18 }}>
+                        Invite members
+                      </div>
+                      <form className="group-invite-join" onSubmit={(e) => void handleSendInvite(e)}>
+                        <input
+                          type="email"
+                          placeholder="friend@example.com"
+                          value={inviteEmail}
+                          onChange={(e) => setInviteEmail(e.target.value)}
+                          required
+                        />
+                        <button type="submit" className="button button-dark" disabled={inviting}>
+                          <Mail size={13} /> {inviting ? 'Sending...' : 'Create invite'}
+                        </button>
+                      </form>
+                      {invites.length > 0 && (
+                        <div className="invites-list">
+                          {invites.map((inv) => (
+                            <div className="invite-row" key={inv.id}>
+                              <div>
+                                <strong>{inv.invited_email}</strong>
+                                <span>{inv.status}</span>
+                              </div>
+                              <button
+                                type="button"
+                                className="share-chip"
+                                onClick={() => void copyInviteLink(inv.invite_token)}
+                              >
+                                {copiedToken === inv.invite_token ? <Check size={12} /> : <Copy size={12} />}
+                                {copiedToken === inv.invite_token ? 'Copied link' : 'Copy invite link'}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+            </div>
           </div>
-        </div>
+        )}
       </motion.div>
     </motion.div>
   );

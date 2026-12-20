@@ -7,6 +7,8 @@ export type EventCategory =
   | 'marriage'
   | 'office_event'
   | 'festival'
+  | 'classmates'
+  | 'alumni'
   | 'other';
 export type GroupRole = 'owner' | 'admin' | 'member';
 
@@ -17,6 +19,8 @@ export const EVENT_CATEGORIES: { value: EventCategory; label: string }[] = [
   { value: 'marriage', label: 'Marriage' },
   { value: 'office_event', label: 'Office Event' },
   { value: 'festival', label: 'Festival' },
+  { value: 'classmates', label: 'Classmates' },
+  { value: 'alumni', label: 'Alumni' },
   { value: 'other', label: 'Other' },
 ];
 
@@ -33,11 +37,20 @@ export interface PlanLimitRow {
   monthly_price_inr: number;
 }
 
+export interface OtherOccasion {
+  label: string;
+  date: string;
+}
+
 export interface ProfileRow {
   id: string;
   email: string;
   display_name: string | null;
   avatar_url: string | null;
+  date_of_birth: string | null;
+  marriage_anniversary: string | null;
+  other_occasions: OtherOccasion[] | null;
+  group_notifications_enabled: boolean | null;
   plan: PlanTier;
   storage_used_bytes: number;
   created_at: string;
@@ -182,6 +195,12 @@ export type CloudYearbookBundle = {
   photos: MomentPhotoRow[];
 };
 
+export type ShareableChapterOption = {
+  chapter: ChapterRow;
+  yearbookTitle: string;
+  yearbookYear: number;
+};
+
 export type GroupWithRole = PrivateGroupRow & {
   role: GroupRole;
 };
@@ -203,6 +222,8 @@ export function normalizeEventCategory(raw?: string | null): EventCategory {
   if (lower.includes('marri') || lower.includes('wedd')) return 'marriage';
   if (lower.includes('office') || lower.includes('work') || lower.includes('career')) return 'office_event';
   if (lower.includes('fest') || lower.includes('holiday')) return 'festival';
+  if (lower.includes('classmate') || lower.includes('school') || lower.includes('college')) return 'classmates';
+  if (lower.includes('alumni') || lower.includes('reunion')) return 'alumni';
   if (lower.includes('other') || lower.includes('creative')) return 'other';
   return 'personal';
 }
