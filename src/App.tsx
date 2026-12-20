@@ -87,7 +87,6 @@ import {
   type PlanLimitRow,
   type PlanTier,
   type ProfileRow,
-  type ShareableChapterOption,
   type Stat,
   type Story,
 } from './types/journal';
@@ -624,21 +623,6 @@ function MainApp({
     );
 
   const activePlanLimit = profile && planLimits ? planLimits[profile.plan] : null;
-  const shareableChapters = useMemo<ShareableChapterOption[]>(() => {
-    const seen = new Map<string, ShareableChapterOption>();
-    for (const bundle of cloudBundles) {
-      for (const ch of bundle.chapters) {
-        if (!seen.has(ch.id)) {
-          seen.set(ch.id, {
-            chapter: ch,
-            yearbookTitle: bundle.yearbook.title,
-            yearbookYear: bundle.yearbook.year,
-          });
-        }
-      }
-    }
-    return Array.from(seen.values());
-  }, [cloudBundles]);
 
   return (
     <main className="min-h-screen overflow-hidden">
@@ -1456,10 +1440,14 @@ function MainApp({
             userId={authUser.id}
             profile={profile}
             planLimit={activePlanLimit}
-            shareableChapters={shareableChapters}
             initialInviteToken={initialInviteToken}
             onClose={() => setGroupsOpen(false)}
             onConsumeInviteToken={onConsumeInviteToken}
+            onStorageChanged={() => {
+              void fetchProfileAndLimits(authUser.id)
+                .then(({ profile: refreshed }) => setProfile(refreshed))
+                .catch(() => {});
+            }}
           />
         )}
       </AnimatePresence>

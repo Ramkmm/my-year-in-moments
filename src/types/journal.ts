@@ -5,6 +5,8 @@ export type EventCategory =
   | 'travel'
   | 'birthday'
   | 'marriage'
+  | 'family'
+  | 'relatives'
   | 'office_event'
   | 'festival'
   | 'classmates'
@@ -17,6 +19,20 @@ export const EVENT_CATEGORIES: { value: EventCategory; label: string }[] = [
   { value: 'travel', label: 'Travel' },
   { value: 'birthday', label: 'Birthday' },
   { value: 'marriage', label: 'Marriage' },
+  { value: 'family', label: 'Family' },
+  { value: 'relatives', label: 'Relatives' },
+  { value: 'office_event', label: 'Office Event' },
+  { value: 'festival', label: 'Festival' },
+  { value: 'classmates', label: 'Classmates' },
+  { value: 'alumni', label: 'Alumni' },
+  { value: 'other', label: 'Other' },
+];
+
+export const GROUP_CATEGORIES: { value: EventCategory; label: string }[] = [
+  { value: 'personal', label: 'Personal' },
+  { value: 'travel', label: 'Travel' },
+  { value: 'family', label: 'Family' },
+  { value: 'relatives', label: 'Relatives' },
   { value: 'office_event', label: 'Office Event' },
   { value: 'festival', label: 'Festival' },
   { value: 'classmates', label: 'Classmates' },
@@ -126,6 +142,7 @@ export interface PrivateGroupRow {
   name: string;
   description: string | null;
   category: EventCategory;
+  avatar_path: string | null;
   created_at: string;
 }
 
@@ -147,12 +164,33 @@ export interface GroupInviteRow {
   created_at: string;
 }
 
-export interface ChapterGroupShareRow {
-  chapter_id: string;
+export interface GroupMomentRow {
+  id: string;
   group_id: string;
-  shared_by: string;
-  shared_at: string;
+  author_id: string;
+  title: string;
+  story: string;
+  category: EventCategory;
+  location_name: string | null;
+  happened_on: string | null;
+  created_at: string;
 }
+
+export interface GroupMomentPhotoRow {
+  id: string;
+  moment_id: string;
+  storage_path: string;
+  mime_type: string;
+  size_bytes: number;
+  caption: string | null;
+  sort_order: number;
+  created_at: string;
+}
+
+export type GroupMomentWithPhotos = {
+  moment: GroupMomentRow;
+  photos: GroupMomentPhotoRow[];
+};
 
 export type Stat = { value: string; label: string; icon: string };
 
@@ -195,20 +233,8 @@ export type CloudYearbookBundle = {
   photos: MomentPhotoRow[];
 };
 
-export type ShareableChapterOption = {
-  chapter: ChapterRow;
-  yearbookTitle: string;
-  yearbookYear: number;
-};
-
 export type GroupWithRole = PrivateGroupRow & {
   role: GroupRole;
-};
-
-export type SharedGroupChapter = {
-  share: ChapterGroupShareRow;
-  chapter: ChapterRow;
-  photos: MomentPhotoRow[];
 };
 
 export function pad2(n: number): string {
@@ -220,6 +246,8 @@ export function normalizeEventCategory(raw?: string | null): EventCategory {
   if (lower.includes('travel')) return 'travel';
   if (lower.includes('birth')) return 'birthday';
   if (lower.includes('marri') || lower.includes('wedd')) return 'marriage';
+  if (lower.includes('family')) return 'family';
+  if (lower.includes('relative')) return 'relatives';
   if (lower.includes('office') || lower.includes('work') || lower.includes('career')) return 'office_event';
   if (lower.includes('fest') || lower.includes('holiday')) return 'festival';
   if (lower.includes('classmate') || lower.includes('school') || lower.includes('college')) return 'classmates';

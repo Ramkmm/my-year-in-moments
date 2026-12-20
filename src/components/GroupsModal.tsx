@@ -1,27 +1,41 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
-import { Check, Copy, Lock, Mail, Plus, Share2, Sparkles, Users, X } from 'lucide-react';
+import {
+  Camera,
+  Check,
+  Copy,
+  Lock,
+  Mail,
+  MapPin,
+  Plus,
+  Sparkles,
+  Trash2,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
 import {
   acceptGroupInvite,
   createGroupInvite,
+  createGroupMoment,
   createPrivateGroup,
+  deleteGroupMoment,
   fetchGroupDetails,
   fetchUserGroups,
   formatCloudError,
-  shareChapterWithGroup,
-  unshareChapterFromGroup,
+  removeGroupAvatar,
+  signStoragePaths,
+  uploadGroupAvatar,
 } from '../lib/cloudStore';
 import {
-  EVENT_CATEGORIES,
+  GROUP_CATEGORIES,
   categoryLabel,
-  pad2,
   type EventCategory,
   type GroupInviteRow,
+  type GroupMomentWithPhotos,
   type GroupWithRole,
   type PlanLimitRow,
   type ProfileRow,
-  type ShareableChapterOption,
-  type SharedGroupChapter,
 } from '../types/journal';
 import { PhotoSurface } from './PhotoSurface';
 
@@ -29,27 +43,28 @@ export function GroupsModal({
   userId,
   profile,
   planLimit,
-  shareableChapters,
   initialInviteToken,
   onClose,
   onConsumeInviteToken,
+  onStorageChanged,
 }: {
   userId: string;
   profile: ProfileRow;
   planLimit: PlanLimitRow;
-  shareableChapters: ShareableChapterOption[];
   initialInviteToken: string;
   onClose: () => void;
   onConsumeInviteToken: () => void;
+  onStorageChanged?: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<'my_groups' | 'create_join'>(
     initialInviteToken ? 'create_join' : 'my_groups'
   );
   const [groups, setGroups] = useState<GroupWithRole[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<string>('');
-  const [shares, setShares] = useState<SharedGroupChapter[]>([]);
+  const [avatarSignedUrls, setAvatarSignedUrls] = useState<Record<string, string>>({});
+  const [groupMoments, setGroupMoments] = useState<GroupMomentWithPhotos[]>([]);
   const [invites, setInvites] = useState<GroupInviteRow[]>([]);
-  const [signedUrls, setSignedUrls] = useState<Record<string, string>>({});
+  const [momentPhotoUrls, setMomentPhotoUrls] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [error, setError] = useState('');
@@ -61,6 +76,19 @@ export function GroupsModal({
   const [groupCategory, setGroupCategory] = useState<EventCategory>('personal');
   const [creating, setCreating] = useState(false);
 
+  // Group profile photo upload state
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+
+  // Group Moment composer state
+  const [momentTitle, setMomentTitle] = useState('');
+  const [momentStory, setMomentStory] = useState('');
+  const [momentCategory, setMomentCategory] = useState<EventCategory>('personal');
+  const [momentDate, setMomentDate] = useState('');
+  const [momentLocation, setMomentLocation] = useState('');
+  const [momentPhotoFile, setMomentPhotoFile] = useState<File | null>(null);
+  const [momentPhotoPreview, setMomentPhotoPreview] = useState('');
+  const [postingMoment, setPostingMoment] = useState(false);
+
   // Invite form state
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviting, setInviting] = useState(false);
@@ -69,16 +97,6 @@ export function GroupsModal({
   // Accept invite state
   const [joinToken, setJoinToken] = useState(initialInviteToken);
   const [joining, setJoining] = useState(false);
-
-  const deduplicatedChapters = useMemo(() => {
-    const byId = new Map<string, ShareableChapterOption>();
-    for (const opt of shareableChapters) {
-      if (!byId.has(opt.chapter.id)) {
-        byId.set(opt.chapter.id, opt);
-      }
-    }
-    return Array.from(byId.values());
-  }, [shareableChapters]);
 
   const ownedGroups = useMemo(
     () => groups.filter((g) => g.role === 'owner' || g.owner_id === userId),
@@ -89,12 +107,22 @@ export function GroupsModal({
     [groups, userId]
   );
 
+  useEffect(() => {
+    return () => {
+      if (momentPhotoPreview) URL.revokeObjectURL(momentPhotoPreview);
+    };
+  }, [momentPhotoPreview]);
+
   const loadGroups = async (preferId?: string) => {
     setLoading(true);
     setError('');
     try {
       const list = await fetchUserGroups(userId);
       setGroups(list);
+      const avatarPaths = list.map((g) => g.avatar_path ?? '').filter(Boolean);
+      const signedAvatars = await signStoragePaths(avatarPaths).catch(() => ({}));
+      setAvatarSignedUrls(signedAvatars);
+
       if (preferId && list.some((g) => g.id === preferId)) {
         setSelectedGroupId(preferId);
       } else if (list.length > 0 && !list.some((g) => g.id === selectedGroupId)) {
@@ -113,16 +141,17 @@ export function GroupsModal({
 
   const loadDetails = async (groupId: string) => {
     if (!groupId) {
-      setShares([]);
+      setGroupMoments([]);
       setInvites([]);
+      setMomentPhotoUrls({});
       return;
     }
     setDetailsLoading(true);
     try {
       const details = await fetchGroupDetails(groupId);
-      setShares(details.shares);
+      setGroupMoments(details.moments);
       setInvites(details.invites);
-      setSignedUrls(details.signedUrls);
+      setMomentPhotoUrls(details.signedUrls);
     } catch (err) {
       setError(formatCloudError(err, 'group'));
     } finally {
@@ -130,9 +159,16 @@ export function GroupsModal({
     }
   };
 
+  const selectedGroup = groups.find((g) => g.id === selectedGroupId) ?? null;
+
   useEffect(() => {
     if (selectedGroupId) {
       void loadDetails(selectedGroupId);
+      const grp = groups.find((g) => g.id === selectedGroupId);
+      if (grp) {
+        const allowed = GROUP_CATEGORIES.some((c) => c.value === grp.category);
+        setMomentCategory(allowed ? grp.category : 'personal');
+      }
     }
   }, [selectedGroupId]);
 
@@ -172,19 +208,128 @@ export function GroupsModal({
     }
   };
 
-  const handleToggleShare = async (chapterId: string, currentlyShared: boolean) => {
-    if (!selectedGroupId) return;
+  const handleGroupAvatarUpload = async (file: File) => {
+    if (!selectedGroup) return;
+    const validType =
+      ['image/jpeg', 'image/png', 'image/webp'].includes(file.type) ||
+      /\.(jpe?g|png|webp)$/i.test(file.name);
+    if (!validType) {
+      setError('Please choose a JPG, PNG, or WebP photograph for the group photo.');
+      return;
+    }
+
+    setError('');
+    setNotice('');
+    setUploadingAvatar(true);
+    try {
+      const { storagePath, signedUrl } = await uploadGroupAvatar(
+        selectedGroup.id,
+        file,
+        file.name,
+        selectedGroup.avatar_path
+      );
+      setGroups((prev) =>
+        prev.map((g) => (g.id === selectedGroup.id ? { ...g, avatar_path: storagePath } : g))
+      );
+      setAvatarSignedUrls((prev) => ({ ...prev, [storagePath]: signedUrl }));
+      setNotice('Updated group profile photograph.');
+      onStorageChanged?.();
+    } catch (err) {
+      setError(formatCloudError(err, 'upload'));
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
+
+  const handleRemoveGroupAvatar = async () => {
+    if (!selectedGroup || !selectedGroup.avatar_path) return;
     setError('');
     setNotice('');
     try {
-      if (currentlyShared) {
-        await unshareChapterFromGroup(chapterId, selectedGroupId);
-        setNotice('Removed chapter from group.');
-      } else {
-        await shareChapterWithGroup(chapterId, selectedGroupId, userId);
-        setNotice('Shared chapter with group.');
-      }
-      await loadDetails(selectedGroupId);
+      const oldPath = selectedGroup.avatar_path;
+      await removeGroupAvatar(selectedGroup.id, oldPath);
+      setGroups((prev) => prev.map((g) => (g.id === selectedGroup.id ? { ...g, avatar_path: null } : g)));
+      setAvatarSignedUrls((prev) => {
+        const copy = { ...prev };
+        delete copy[oldPath];
+        return copy;
+      });
+      setNotice('Removed group profile photograph.');
+      onStorageChanged?.();
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    }
+  };
+
+  const handlePickMomentPhoto = (file: File) => {
+    const validType =
+      ['image/jpeg', 'image/png', 'image/webp'].includes(file.type) ||
+      /\.(jpe?g|png|webp)$/i.test(file.name);
+    if (!validType) {
+      setError('Please choose a JPG, PNG, or WebP photograph.');
+      return;
+    }
+    setError('');
+    if (momentPhotoPreview) URL.revokeObjectURL(momentPhotoPreview);
+    setMomentPhotoFile(file);
+    setMomentPhotoPreview(URL.createObjectURL(file));
+  };
+
+  const clearMomentPhotoDraft = () => {
+    if (momentPhotoPreview) URL.revokeObjectURL(momentPhotoPreview);
+    setMomentPhotoFile(null);
+    setMomentPhotoPreview('');
+  };
+
+  const handlePostGroupMoment = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedGroup) return;
+    if (!momentTitle.trim() && !momentStory.trim() && !momentPhotoFile) {
+      setError('Add a title, memory, or photograph before posting.');
+      return;
+    }
+
+    setError('');
+    setNotice('');
+    setPostingMoment(true);
+    try {
+      await createGroupMoment(
+        userId,
+        selectedGroup.id,
+        {
+          title: momentTitle,
+          story: momentStory,
+          category: momentCategory,
+          locationName: momentLocation,
+          happenedOn: momentDate,
+        },
+        momentPhotoFile,
+        momentPhotoFile?.name
+      );
+      setMomentTitle('');
+      setMomentStory('');
+      setMomentDate('');
+      setMomentLocation('');
+      clearMomentPhotoDraft();
+      setNotice(`Posted moment to ${selectedGroup.name}.`);
+      await loadDetails(selectedGroup.id);
+      onStorageChanged?.();
+    } catch (err) {
+      setError(formatCloudError(err, 'upload'));
+    } finally {
+      setPostingMoment(false);
+    }
+  };
+
+  const handleDeleteGroupMoment = async (item: GroupMomentWithPhotos) => {
+    if (!selectedGroup) return;
+    setError('');
+    setNotice('');
+    try {
+      await deleteGroupMoment(item.moment.id, item.photos);
+      setNotice('Deleted group moment.');
+      await loadDetails(selectedGroup.id);
+      onStorageChanged?.();
     } catch (err) {
       setError(formatCloudError(err, 'group'));
     }
@@ -240,9 +385,12 @@ export function GroupsModal({
     }
   };
 
-  const selectedGroup = groups.find((g) => g.id === selectedGroupId) ?? null;
-  const sharedChapterIds = new Set(shares.map((s) => s.chapter.id));
   const canCreate = planLimit.can_create_groups && profile.plan !== 'free';
+  const isSelectedOwner = Boolean(
+    selectedGroup && (selectedGroup.role === 'owner' || selectedGroup.owner_id === userId)
+  );
+  const selectedGroupAvatarUrl =
+    selectedGroup?.avatar_path ? avatarSignedUrls[selectedGroup.avatar_path] ?? '' : '';
 
   return (
     <motion.div
@@ -322,7 +470,7 @@ export function GroupsModal({
               <form className="group-form" onSubmit={(e) => void handleCreateGroup(e)}>
                 <input
                   type="text"
-                  placeholder="Group name (e.g. Class of 2018 or Goa Crew)"
+                  placeholder="Group name (e.g. Family Reunion or Class of 2018)"
                   value={groupName}
                   onChange={(e) => setGroupName(e.target.value)}
                 />
@@ -337,7 +485,7 @@ export function GroupsModal({
                   value={groupCategory}
                   onChange={(e) => setGroupCategory(e.target.value as EventCategory)}
                 >
-                  {EVENT_CATEGORIES.map((cat) => (
+                  {GROUP_CATEGORIES.map((cat) => (
                     <option key={cat.value} value={cat.value}>
                       {cat.label}
                     </option>
@@ -352,7 +500,8 @@ export function GroupsModal({
             <div>
               <div className="groups-section-title">Join via invite link or token</div>
               <p className="groups-muted" style={{ marginBottom: 10 }}>
-                Paste the invite link or token shared by a group owner to join their private circle.
+                Paste the invite link or token shared by a group owner to join their private circle. Invited members
+                only see moments posted inside that group—never personal yearbooks.
               </p>
               <form className="group-invite-join" onSubmit={(e) => void handleAcceptInvite(e)}>
                 <input
@@ -397,10 +546,21 @@ export function GroupsModal({
                           className={`group-list-item ${g.id === selectedGroupId ? 'active' : ''}`}
                           onClick={() => setSelectedGroupId(g.id)}
                         >
-                          <strong>{g.name}</strong>
-                          <span>
-                            {categoryLabel(g.category)} · {g.role}
-                          </span>
+                          <div className="group-list-row">
+                            <div className="group-list-avatar">
+                              {g.avatar_path && avatarSignedUrls[g.avatar_path] ? (
+                                <img src={avatarSignedUrls[g.avatar_path]} alt="" />
+                              ) : (
+                                <Users size={14} />
+                              )}
+                            </div>
+                            <div>
+                              <strong>{g.name}</strong>
+                              <span>
+                                {categoryLabel(g.category)} · {g.role}
+                              </span>
+                            </div>
+                          </div>
                         </button>
                       ))}
                     </div>
@@ -420,10 +580,21 @@ export function GroupsModal({
                           className={`group-list-item ${g.id === selectedGroupId ? 'active' : ''}`}
                           onClick={() => setSelectedGroupId(g.id)}
                         >
-                          <strong>{g.name}</strong>
-                          <span>
-                            {categoryLabel(g.category)} · {g.role}
-                          </span>
+                          <div className="group-list-row">
+                            <div className="group-list-avatar">
+                              {g.avatar_path && avatarSignedUrls[g.avatar_path] ? (
+                                <img src={avatarSignedUrls[g.avatar_path]} alt="" />
+                              ) : (
+                                <Users size={14} />
+                              )}
+                            </div>
+                            <div>
+                              <strong>{g.name}</strong>
+                              <span>
+                                {categoryLabel(g.category)} · {g.role}
+                              </span>
+                            </div>
+                          </div>
                         </button>
                       ))}
                     </div>
@@ -437,68 +608,174 @@ export function GroupsModal({
                 <div className="groups-empty">
                   <Sparkles size={18} />
                   <p>
-                    Select a group to view its shared chapters, share chapters from your yearbooks, or invite
-                    members. Group chapters stay completely separate from your personal timeline.
+                    Select a group to view its dedicated profile, post group moments, or invite members. Personal
+                    yearbook photos are never shared here.
                   </p>
                 </div>
               ) : (
                 <>
                   <div className="group-detail-head">
-                    <div>
-                      <h3>{selectedGroup.name}</h3>
-                      {selectedGroup.description && <p>{selectedGroup.description}</p>}
+                    <div className="group-profile-header">
+                      <div className="group-avatar-circle">
+                        {selectedGroupAvatarUrl ? (
+                          <img src={selectedGroupAvatarUrl} alt={selectedGroup.name} />
+                        ) : (
+                          <Users size={22} strokeWidth={1.6} />
+                        )}
+                      </div>
+                      <div>
+                        <h3>{selectedGroup.name}</h3>
+                        {selectedGroup.description && <p>{selectedGroup.description}</p>}
+                        {isSelectedOwner && (
+                          <div className="group-avatar-actions">
+                            <label className="upload-button">
+                              <Camera size={12} />{' '}
+                              {uploadingAvatar
+                                ? 'Uploading...'
+                                : selectedGroup.avatar_path
+                                  ? 'Change group photo'
+                                  : 'Add group photo'}
+                              <input
+                                type="file"
+                                accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                                disabled={uploadingAvatar}
+                                onChange={(e) => {
+                                  const input = e.currentTarget;
+                                  const file = input.files?.[0];
+                                  input.value = '';
+                                  if (file) void handleGroupAvatarUpload(file);
+                                }}
+                              />
+                            </label>
+                            {selectedGroup.avatar_path && (
+                              <button
+                                type="button"
+                                className="remove-photo"
+                                onClick={() => void handleRemoveGroupAvatar()}
+                              >
+                                <Trash2 size={12} /> Remove
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </div>
                     <span className="group-role-badge">
                       {categoryLabel(selectedGroup.category)} · {selectedGroup.role.toUpperCase()}
                     </span>
                   </div>
 
-                  <div className="groups-section-title">Share your chapters into {selectedGroup.name}</div>
-                  {deduplicatedChapters.length === 0 ? (
-                    <p className="groups-muted">Create chapters in your yearbook first to share them here.</p>
-                  ) : (
-                    <div className="group-share-picker">
-                      {deduplicatedChapters.map(({ chapter: ch, yearbookTitle, yearbookYear }) => {
-                        const isShared = sharedChapterIds.has(ch.id);
-                        return (
-                          <button
-                            type="button"
-                            key={ch.id}
-                            className={`group-chapter-chip ${isShared ? 'shared' : ''}`}
-                            onClick={() => void handleToggleShare(ch.id, isShared)}
-                          >
-                            <Share2 size={12} />
-                            <span>
-                              {yearbookTitle} ({yearbookYear}) · {pad2(ch.chapter_number)} · {ch.title}
-                            </span>
-                            <em>{isShared ? 'Shared ✓' : 'Share'}</em>
-                          </button>
-                        );
-                      })}
+                  <div className="groups-section-title">Post a moment to {selectedGroup.name}</div>
+                  <form className="group-moment-composer" onSubmit={(e) => void handlePostGroupMoment(e)}>
+                    <div className="group-moment-row">
+                      <input
+                        type="text"
+                        placeholder="Moment title (e.g. Sunday dinner)"
+                        value={momentTitle}
+                        onChange={(e) => setMomentTitle(e.target.value)}
+                      />
+                      <select
+                        aria-label="Moment category"
+                        value={momentCategory}
+                        onChange={(e) => setMomentCategory(e.target.value as EventCategory)}
+                      >
+                        {GROUP_CATEGORIES.map((cat) => (
+                          <option key={cat.value} value={cat.value}>
+                            {cat.label}
+                          </option>
+                        ))}
+                      </select>
                     </div>
-                  )}
+                    <div className="group-moment-row">
+                      <input
+                        type="date"
+                        aria-label="Moment date"
+                        value={momentDate}
+                        onChange={(e) => setMomentDate(e.target.value)}
+                      />
+                      <input
+                        type="text"
+                        placeholder="Location (optional)"
+                        value={momentLocation}
+                        onChange={(e) => setMomentLocation(e.target.value)}
+                      />
+                    </div>
+                    <textarea
+                      rows={2}
+                      placeholder="Write a shared memory for this group..."
+                      value={momentStory}
+                      onChange={(e) => setMomentStory(e.target.value)}
+                    />
+                    {momentPhotoPreview && (
+                      <div className="group-moment-preview">
+                        <img src={momentPhotoPreview} alt="Moment preview" />
+                        <button type="button" className="remove-photo" onClick={clearMomentPhotoDraft}>
+                          <Trash2 size={12} /> Remove photo
+                        </button>
+                      </div>
+                    )}
+                    <div className="group-moment-actions">
+                      <label className="upload-button">
+                        <Upload size={13} /> {momentPhotoFile ? 'Change photograph' : 'Attach photograph'}
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                          onChange={(e) => {
+                            const input = e.currentTarget;
+                            const file = input.files?.[0];
+                            input.value = '';
+                            if (file) handlePickMomentPhoto(file);
+                          }}
+                        />
+                      </label>
+                      <button type="submit" className="button button-dark" disabled={postingMoment}>
+                        <Plus size={14} /> {postingMoment ? 'Posting...' : 'Post group moment'}
+                      </button>
+                    </div>
+                  </form>
 
                   <div className="groups-section-title" style={{ marginTop: 18 }}>
-                    Chapters shared in {selectedGroup.name}
+                    Group moments ({groupMoments.length})
                   </div>
                   {detailsLoading ? (
-                    <p className="groups-muted">Loading shared chapters...</p>
-                  ) : shares.length === 0 ? (
-                    <p className="groups-muted">No chapters shared into this group yet.</p>
+                    <p className="groups-muted">Loading group moments...</p>
+                  ) : groupMoments.length === 0 ? (
+                    <p className="groups-muted">No moments posted in this group yet.</p>
                   ) : (
                     <div className="group-shared-feed">
-                      {shares.map(({ chapter, photos }) => {
-                        const url = photos[0]?.storage_path ? signedUrls[photos[0].storage_path] ?? '' : '';
+                      {groupMoments.map((item) => {
+                        const { moment, photos } = item;
+                        const url = photos[0]?.storage_path ? momentPhotoUrls[photos[0].storage_path] ?? '' : '';
+                        const canDelete = isSelectedOwner || moment.author_id === userId;
                         return (
-                          <article className="group-shared-card" key={chapter.id}>
-                            <PhotoSurface src={url} alt={chapter.title} className="group-shared-thumb" />
-                            <div>
-                              <div className="group-shared-meta">
-                                {categoryLabel(chapter.category)}
-                                {chapter.happened_on ? ` · ${chapter.happened_on}` : ''}
+                          <article className="group-shared-card" key={moment.id}>
+                            <PhotoSurface src={url} alt={moment.title} className="group-shared-thumb" />
+                            <div className="group-shared-body">
+                              <div className="group-shared-top">
+                                <div className="group-shared-meta">
+                                  {categoryLabel(moment.category)}
+                                  {moment.happened_on ? ` · ${moment.happened_on}` : ''}
+                                  {moment.location_name ? (
+                                    <>
+                                      {' · '}
+                                      <MapPin size={10} style={{ display: 'inline', verticalAlign: 'middle' }} />{' '}
+                                      {moment.location_name}
+                                    </>
+                                  ) : null}
+                                </div>
+                                {canDelete && (
+                                  <button
+                                    type="button"
+                                    className="remove-photo"
+                                    aria-label={`Delete ${moment.title}`}
+                                    onClick={() => void handleDeleteGroupMoment(item)}
+                                  >
+                                    <Trash2 size={12} />
+                                  </button>
+                                )}
                               </div>
-                              <h4>{chapter.title}</h4>
-                              {chapter.story && <p>{chapter.story}</p>}
+                              <h4>{moment.title}</h4>
+                              {moment.story && <p>{moment.story}</p>}
                             </div>
                           </article>
                         );
