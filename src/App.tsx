@@ -704,7 +704,7 @@ function MainApp({
         </aside>
       )}
 
-      {authUser && pendingLocalDraft && !migrationDismissed && (
+      {authUser && !cloudLoading && cloudBundles.length === 0 && pendingLocalDraft && !migrationDismissed && (
         <aside className="migration-banner page-pad" aria-label="Import saved browser story">
           <div className="demo-banner-copy">
             <span className="demo-badge">
@@ -1439,6 +1439,20 @@ function MainApp({
             photoUrls={activePhotoUrls}
             profile={profile}
             planLimits={planLimits}
+            pendingLocalDraft={cloudBundles.length > 0 ? pendingLocalDraft : null}
+            onImportLocal={async () => {
+              if (!authUser || !pendingLocalDraft) return;
+              setImportingLocal(true);
+              try {
+                const createdId = await importLocalStoryToCloud(authUser.id, pendingLocalDraft);
+                setPendingLocalDraft(null);
+                await loadCloudDataForUser(authUser, createdId);
+                setEditorOpen(false);
+                showSaveNotice('Imported your browser story and photos into Supabase!');
+              } finally {
+                setImportingLocal(false);
+              }
+            }}
             seedChapterIfEmpty={seedOnOpen}
             onClose={() => setEditorOpen(false)}
             onRestoreSaved={() => {
@@ -1625,6 +1639,8 @@ function Editor({
   photoUrls,
   profile,
   planLimits,
+  pendingLocalDraft,
+  onImportLocal,
   seedChapterIfEmpty,
   onClose,
   onRestoreSaved,
@@ -1642,6 +1658,8 @@ function Editor({
   photoUrls: Record<string, string>;
   profile: ProfileRow | null;
   planLimits: Record<PlanTier, PlanLimitRow> | null;
+  pendingLocalDraft: Story | null;
+  onImportLocal: () => Promise<void>;
   seedChapterIfEmpty: boolean;
   onClose: () => void;
   onRestoreSaved: () => void;
@@ -1669,6 +1687,7 @@ function Editor({
   const [saveError, setSaveError] = useState<string>('');
   const [uploadingCount, setUploadingCount] = useState<number>(0);
   const [isSaving, setIsSaving] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
   const [confirmBlank, setConfirmBlank] = useState(false);
 
   // Local mode photo tracking
@@ -1838,6 +1857,32 @@ function Editor({
             <span>
               Storage: {formatBytes(profile.storage_used_bytes)} / {formatBytes(activeLimit.storage_limit_bytes)}
             </span>
+          </div>
+        )}
+
+        {isCloud && pendingLocalDraft && (
+          <div className="editor-import-strip">
+            <span>
+              Browser draft found (<strong>{pendingLocalDraft.name}</strong> · {pendingLocalDraft.moments.length}{' '}
+              chapters).
+            </span>
+            <button
+              type="button"
+              disabled={isImporting || isSaving}
+              onClick={async () => {
+                setSaveError('');
+                setIsImporting(true);
+                try {
+                  await onImportLocal();
+                } catch (err) {
+                  setSaveError(formatCloudError(err, 'upload'));
+                } finally {
+                  setIsImporting(false);
+                }
+              }}
+            >
+              <Upload size={12} /> {isImporting ? 'Importing...' : 'Import saved browser story'}
+            </button>
           </div>
         )}
 

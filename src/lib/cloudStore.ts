@@ -384,6 +384,21 @@ export async function deleteCloudYearbook(yearbookId: string, existingPhotos: Mo
   if (error) throw new Error(formatCloudError(error));
 }
 
+function buildChapterFields(moment: Moment, chapterNumber: number, fallbackScope: MomentScope) {
+  const chSlug = moment.shareSlug || generateShareSlug(moment.title || `chapter-${chapterNumber}`);
+  return {
+    chapter_number: chapterNumber,
+    title: moment.title?.trim() || 'New chapter',
+    story: (moment.description ?? '').trim(),
+    category: moment.category ?? normalizeEventCategory(moment.type),
+    scope: moment.scope ?? fallbackScope,
+    location_name: moment.locationName?.trim() || null,
+    happened_on: moment.date?.trim() || null,
+    is_public: Boolean(moment.isPublic),
+    share_slug: chSlug,
+  };
+}
+
 export async function saveCloudYearbook(params: {
   userId: string;
   draft: Story;
@@ -474,24 +489,14 @@ export async function saveCloudYearbook(params: {
   for (let idx = 0; idx < draft.moments.length; idx++) {
     const m = draft.moments[idx];
     const chapterNumber = idx + 1;
-    const chSlug = m.shareSlug || generateShareSlug(m.title || `chapter-${chapterNumber}`);
+    const fields = buildChapterFields(m, chapterNumber, draft.scope);
     const isExisting = !m.isNew && Boolean(m.id) && existingChapterIds.has(m.id!);
 
     let savedChapterId: string;
     if (isExisting) {
       const { error: upErr } = await supabase
         .from('chapters')
-        .update({
-          chapter_number: chapterNumber,
-          title: m.title.trim() || 'Untitled chapter',
-          story: m.description.trim() || null,
-          category: m.category ?? normalizeEventCategory(m.type),
-          scope: m.scope ?? draft.scope,
-          location_name: m.locationName?.trim() || null,
-          happened_on: m.date?.trim() || null,
-          is_public: Boolean(m.isPublic),
-          share_slug: chSlug,
-        })
+        .update(fields)
         .eq('id', m.id!)
         .eq('owner_id', userId);
       if (upErr) throw new Error(formatCloudError(upErr));
@@ -502,15 +507,7 @@ export async function saveCloudYearbook(params: {
         .insert({
           yearbook_id: yearbookId,
           owner_id: userId,
-          chapter_number: chapterNumber,
-          title: m.title.trim() || 'Untitled chapter',
-          story: m.description.trim() || null,
-          category: m.category ?? normalizeEventCategory(m.type),
-          scope: m.scope ?? draft.scope,
-          location_name: m.locationName?.trim() || null,
-          happened_on: m.date?.trim() || null,
-          is_public: Boolean(m.isPublic),
-          share_slug: chSlug,
+          ...fields,
         })
         .select('id')
         .single<{ id: string }>();
@@ -600,40 +597,50 @@ export async function importLocalStoryToCloud(userId: string, localStory: Story)
   if (ybErr || !yearbook) throw new Error(formatCloudError(ybErr));
 
   const uploadedPaths: string[] = [];
-  for (let idx = 0; idx < moments.length; idx++) {
-    const m = moments[idx];
-    const { data: ch, error: chErr } = await supabase
-      .from('chapters')
-      .insert({
-        yearbook_id: yearbook.id,
-        owner_id: userId,
-        chapter_number: idx + 1,
-        title: m.title.trim() || 'Untitled chapter',
-        story: m.description.trim() || null,
-        category: m.category ?? normalizeEventCategory(m.type),
-        scope: m.scope ?? localStory.scope ?? 'yearly',
-        location_name: m.locationName?.trim() || null,
-        happened_on: m.date?.trim() || null,
-        is_public: false,
-        share_slug: generateShareSlug(m.title || `chapter-${idx + 1}`),
-      })
-      .select('id')
-      .single<{ id: string }>();
+  const uploadedPhotoIds: string[] = [];
+  try {
+    for (let idx = 0; idx < moments.length; idx++) {
+      const m = moments[idx];
+      const fields = buildChapterFields(m, idx + 1, localStory.scope ?? 'yearly');
+      const { data: ch, error: chErr } = await supabase
+        .from('chapters')
+        .insert({
+          yearbook_id: yearbook.id,
+          owner_id: userId,
+          ...fields,
+          is_public: false,
+        })
+        .select('id')
+        .single<{ id: string }>();
 
-    if (chErr || !ch) throw new Error(formatCloudError(chErr));
+      if (chErr || !ch) throw new Error(formatCloudError(chErr));
 
-    if (isLocalUploadedPhotoId(m.image) && localBlobs[m.image]) {
-      const photoRow = await uploadPhotoAndRecord(userId, ch.id, localBlobs[m.image]);
-      uploadedPaths.push(photoRow.storage_path);
+      if (isLocalUploadedPhotoId(m.image) && localBlobs[m.image]) {
+        const photoRow = await uploadPhotoAndRecord(userId, ch.id, localBlobs[m.image]);
+        uploadedPhotoIds.push(photoRow.id);
+        uploadedPaths.push(photoRow.storage_path);
+      }
     }
-  }
 
-  if (uploadedPaths.length > 0) {
-    await supabase
-      .from('yearbooks')
-      .update({ cover_photo_path: uploadedPaths[1] ?? uploadedPaths[0] })
-      .eq('id', yearbook.id)
-      .eq('owner_id', userId);
+    if (uploadedPaths.length > 0) {
+      const { error: coverErr } = await supabase
+        .from('yearbooks')
+        .update({ cover_photo_path: uploadedPaths[1] ?? uploadedPaths[0] })
+        .eq('id', yearbook.id)
+        .eq('owner_id', userId);
+      if (coverErr) throw new Error(formatCloudError(coverErr));
+    }
+  } catch (err) {
+    // Roll back partial import so failed attempts leave zero orphan photos, chapters, or inflated storage_used_bytes.
+    if (uploadedPhotoIds.length > 0) {
+      await supabase.from('moment_photos').delete().in('id', uploadedPhotoIds);
+    }
+    if (uploadedPaths.length > 0) {
+      await supabase.storage.from(BUCKET).remove(uploadedPaths).catch(() => {});
+    }
+    await supabase.from('chapters').delete().eq('yearbook_id', yearbook.id).eq('owner_id', userId);
+    await supabase.from('yearbooks').delete().eq('id', yearbook.id).eq('owner_id', userId);
+    throw err;
   }
 
   // Only clear local draft after all Supabase inserts and uploads succeed.

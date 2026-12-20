@@ -114,6 +114,9 @@
 .slide-location{display:inline-flex;align-items:center;gap:4px;font-size:10px;color:#725d88;margin:0 0 6px}
 .editor-fields select,.editor-moment-fields select,.group-form select{border:1px solid #d8d1d9;background:#faf8f4;padding:10px;color:#29232e;font-size:11px}
 .editor-quota-strip{margin-top:12px;padding:9px 12px;background:#e6e0ee;border:1px solid #cfc4de;color:#2e243a;font-size:11px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.editor-import-strip{margin-top:10px;padding:9px 12px;background:#e4f2e8;border:1px solid #b8d9c1;color:#1e4a2c;font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.editor-import-strip button{display:inline-flex;align-items:center;gap:6px;border:1px solid #2b663f;background:#fff;color:#1e4a2c;padding:6px 10px;font-size:10px;font-weight:600;cursor:pointer}
+.editor-import-strip button:disabled{opacity:.6;cursor:not-allowed}
 .editor-info{margin:0;padding:8px 10px;background:#e4f2e8;border:1px solid #b8d9c1;color:#1e5630;font-size:11px}
 .chapter-reorder-group{display:inline-flex;gap:6px}
 .remove-photo:disabled{opacity:.45;cursor:not-allowed}
