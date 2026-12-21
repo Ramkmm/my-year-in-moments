@@ -50,6 +50,7 @@ import {
   deleteCloudYearbook,
   describePlanSummary,
   extractInviteToken,
+  fetchGroupOccasionsToday,
   fetchProfileAndLimits,
   fetchUserGroups,
   fetchUserYearbooks,
@@ -84,6 +85,7 @@ import {
   pad2,
   type CloudYearbookBundle,
   type EventCategory,
+  type GroupOccasionToday,
   type Moment,
   type MomentScope,
   type PlanLimitRow,
@@ -251,6 +253,7 @@ function MainApp({
   const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(null);
   const [groupsOpen, setGroupsOpen] = useState<boolean>(false);
   const [unreadGroupIds, setUnreadGroupIds] = useState<Record<string, boolean>>({});
+  const [occasionsToday, setOccasionsToday] = useState<GroupOccasionToday[]>([]);
   const [lastGroupActivity, setLastGroupActivity] = useState<{ groupId: string; ts: number } | null>(null);
   const groupsOpenRef = useRef<boolean>(false);
   const activeViewedGroupIdRef = useRef<string>('');
@@ -407,6 +410,7 @@ function MainApp({
         setMigrationDismissed(false);
         setGroupsOpen(false);
         setUnreadGroupIds({});
+        setOccasionsToday([]);
         setLastGroupActivity(null);
         activeViewedGroupIdRef.current = '';
         userGroupIdsRef.current.clear();
@@ -702,14 +706,40 @@ function MainApp({
     }
   }, [authReady, authUser, profile, activePlanLimit, initialInviteToken]);
 
-  // Realtime group-activity subscription (respecting Pro/Prime group_notifications_enabled).
+  const refreshOccasions = async () => {
+    if (!supabase || !authUser || !profile) {
+      setOccasionsToday([]);
+      return;
+    }
+    const isProOrPrime = profile.plan === 'pro' || profile.plan === 'prime';
+    if (isProOrPrime && !profile.group_notifications_enabled) {
+      setOccasionsToday([]);
+      return;
+    }
+    try {
+      const list = await fetchGroupOccasionsToday();
+      setOccasionsToday(list);
+    } catch {
+      // Ignore if occasions RPC is temporarily unavailable.
+    }
+  };
+
+  // Realtime group-activity subscription & today's group occasions (respecting Pro/Prime group_notifications_enabled).
   useEffect(() => {
     if (!supabase || !authUser || !profile) return;
     const isProOrPrime = profile.plan === 'pro' || profile.plan === 'prime';
     if (isProOrPrime && !profile.group_notifications_enabled) {
       setUnreadGroupIds({});
+      setOccasionsToday([]);
       return;
     }
+
+    let cancelled = false;
+    void fetchGroupOccasionsToday()
+      .then((list) => {
+        if (!cancelled) setOccasionsToday(list);
+      })
+      .catch(() => {});
 
     const client = supabase;
     const handleIncomingGroupActivity = async (groupId: string, authorId: string) => {
@@ -780,11 +810,21 @@ function MainApp({
       .subscribe();
 
     return () => {
+      cancelled = true;
       void client.removeChannel(channel);
     };
-  }, [authUser, profile?.id, profile?.plan, profile?.group_notifications_enabled]);
+  }, [
+    authUser,
+    profile?.id,
+    profile?.plan,
+    profile?.group_notifications_enabled,
+    profile?.date_of_birth,
+    profile?.marriage_anniversary,
+    profile?.other_occasions,
+  ]);
 
-  const hasUnreadGroups = Object.values(unreadGroupIds).some(Boolean);
+  const hasUnreadGroups =
+    Object.values(unreadGroupIds).some(Boolean) || occasionsToday.length > 0;
 
   return (
     <main className="min-h-screen overflow-hidden">
@@ -1606,7 +1646,9 @@ function MainApp({
             planLimit={activePlanLimit}
             initialInviteToken={initialInviteToken}
             unreadGroupIds={unreadGroupIds}
+            occasionsToday={occasionsToday}
             lastGroupActivity={lastGroupActivity}
+            onRefreshOccasions={() => void refreshOccasions()}
             onActiveGroupChange={(groupId) => {
               activeViewedGroupIdRef.current = groupId;
               if (groupId) {

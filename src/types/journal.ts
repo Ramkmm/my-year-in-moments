@@ -223,6 +223,18 @@ export interface GroupContentReportRow {
   created_at?: string;
 }
 
+export type OccasionType = 'birthday' | 'marriage_anniversary' | 'other';
+
+export interface GroupOccasionToday {
+  group_id: string;
+  group_name: string;
+  user_id: string;
+  display_name: string;
+  occasion_type: OccasionType;
+  occasion_label: string;
+  event_date: string;
+}
+
 export type GroupMomentWithPhotos = {
   moment: GroupMomentRow;
   photos: GroupMomentPhotoRow[];

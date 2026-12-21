@@ -347,3 +347,12 @@
 .group-moderation-reason{color:#991b1b;font-weight:600}
 .group-moderation-preview{margin:0;padding:6px 8px;background:#f8f5f9;border-left:2px solid #d1bcc9;font-size:11px;color:#2f2736;line-height:1.45;word-break:break-word}
 .group-moderation-actions{display:flex;flex-wrap:wrap;gap:6px}
+
+.group-celebrations-card{margin-bottom:14px;padding:12px 14px;border:1px solid #bbf7d0;background:linear-gradient(135deg,#f0fdf4,#fefce8);border-radius:2px}
+.group-celebrations-head{display:flex;align-items:center;gap:7px;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#15803d;margin-bottom:8px}
+.group-celebrations-list{display:flex;flex-direction:column;gap:8px}
+.group-celebration-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 10px;background:#fff;border:1px solid #dcfce7}
+.group-celebration-info{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;color:#1f2937}
+.group-celebration-badge{padding:2px 7px;font-size:10px;font-weight:600;background:#dcfce7;color:#166534;border:1px solid #bbf7d0}
+.group-wish-btn{border-color:#86efac;color:#15803d;background:#f0fdf4;font-weight:600}
+.group-wish-btn:hover{border-color:#16a34a;background:#dcfce7;color:#14532d}

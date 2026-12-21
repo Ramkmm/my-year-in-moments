@@ -17,11 +17,13 @@ import {
   type GroupMomentReplyRow,
   type GroupMomentRow,
   type GroupMomentWithPhotos,
+  type GroupOccasionToday,
   type GroupRole,
   type GroupWithRole,
   type Moment,
   type MomentPhotoRow,
   type MomentScope,
+  type OccasionType,
   type OtherOccasion,
   type PlanLimitRow,
   type PlanTier,
@@ -1706,4 +1708,53 @@ export async function updateGroupReportStatus(
   if (error) {
     throw new Error(formatCloudError(error, 'group'));
   }
+}
+
+export function getLocalTodayIsoDate(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function normalizeOccasionType(value: unknown): OccasionType {
+  if (value === 'birthday' || value === 'marriage_anniversary' || value === 'other') {
+    return value;
+  }
+  return 'other';
+}
+
+export async function fetchGroupOccasionsToday(groupId?: string): Promise<GroupOccasionToday[]> {
+  const supabase = requireSupabase();
+  const today = getLocalTodayIsoDate();
+  const { data, error } = await supabase.rpc('list_group_occasions_today', {
+    p_group_id: groupId ?? null,
+    p_today: today,
+  });
+
+  if (error) {
+    throw new Error(formatCloudError(error, 'group'));
+  }
+
+  return ((data ?? []) as Record<string, unknown>[])
+    .map((row): GroupOccasionToday => {
+      const occasionType = normalizeOccasionType(row.occasion_type);
+      const fallbackLabel =
+        occasionType === 'birthday'
+          ? 'Birthday'
+          : occasionType === 'marriage_anniversary'
+            ? 'Marriage Anniversary'
+            : 'Special Occasion';
+      return {
+        group_id: String(row.group_id ?? ''),
+        group_name: String(row.group_name ?? ''),
+        user_id: String(row.user_id ?? ''),
+        display_name: String(row.display_name ?? row.email ?? 'A group member'),
+        occasion_type: occasionType,
+        occasion_label: String(row.occasion_label ?? '').trim() || fallbackLabel,
+        event_date: String(row.event_date ?? today),
+      };
+    })
+    .filter((occ) => Boolean(occ.group_id && occ.user_id));
 }

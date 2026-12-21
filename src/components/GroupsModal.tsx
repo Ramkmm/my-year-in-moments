@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Ban,
+  Cake,
   Camera,
   Check,
   Copy,
@@ -43,6 +44,7 @@ import {
   fetchGroupMembers,
   fetchUserGroups,
   formatCloudError,
+  getLocalTodayIsoDate,
   inspectSuspiciousLinks,
   removeGroupAvatar,
   reportGroupContent,
@@ -66,6 +68,7 @@ import {
   type GroupInviteRow,
   type GroupMemberProfile,
   type GroupMomentWithPhotos,
+  type GroupOccasionToday,
   type GroupWithRole,
   type PlanLimitRow,
   type ProfileRow,
@@ -96,9 +99,11 @@ export function GroupsModal({
   planLimit,
   initialInviteToken,
   unreadGroupIds,
+  occasionsToday,
   lastGroupActivity,
   onActiveGroupChange,
   onMomentsLoaded,
+  onRefreshOccasions,
   onClose,
   onConsumeInviteToken,
   onStorageChanged,
@@ -108,9 +113,11 @@ export function GroupsModal({
   planLimit: PlanLimitRow;
   initialInviteToken: string;
   unreadGroupIds: Record<string, boolean>;
+  occasionsToday: GroupOccasionToday[];
   lastGroupActivity: { groupId: string; ts: number } | null;
   onActiveGroupChange: (groupId: string) => void;
   onMomentsLoaded: (groupId: string, momentIds: string[]) => void;
+  onRefreshOccasions?: () => void;
   onClose: () => void;
   onConsumeInviteToken: () => void;
   onStorageChanged?: () => void;
@@ -159,6 +166,7 @@ export function GroupsModal({
   const [momentLocation, setMomentLocation] = useState('');
   const [momentAttachments, setMomentAttachments] = useState<QueuedAttachment[]>([]);
   const attachmentsRef = useRef<QueuedAttachment[]>([]);
+  const composerTitleRef = useRef<HTMLInputElement | null>(null);
   const [postingMoment, setPostingMoment] = useState(false);
 
   // Replies state
@@ -214,6 +222,51 @@ export function GroupsModal({
   const isSelectedExactOwner = Boolean(
     selectedGroup && (selectedGroup.role === 'owner' || selectedGroup.owner_id === userId)
   );
+
+  const occasionsByGroupId = useMemo(() => {
+    const map: Record<string, GroupOccasionToday[]> = {};
+    for (const occ of occasionsToday) {
+      if (!occ.group_id) continue;
+      if (!map[occ.group_id]) map[occ.group_id] = [];
+      map[occ.group_id].push(occ);
+    }
+    return map;
+  }, [occasionsToday]);
+
+  const selectedGroupOccasions = useMemo(
+    () => (selectedGroupId ? occasionsByGroupId[selectedGroupId] ?? [] : []),
+    [occasionsByGroupId, selectedGroupId]
+  );
+
+  const formatOccasionLabel = (occ: GroupOccasionToday): string => {
+    if (occ.occasion_type === 'birthday') return occ.occasion_label || 'Birthday';
+    if (occ.occasion_type === 'marriage_anniversary') {
+      return occ.occasion_label || 'Marriage Anniversary';
+    }
+    return occ.occasion_label || 'Special Occasion';
+  };
+
+  const handlePrefillWish = (occ: GroupOccasionToday) => {
+    const who = occ.display_name || 'Friend';
+    const label = formatOccasionLabel(occ);
+    if (occ.occasion_type === 'birthday') {
+      setMomentTitle(`Happy Birthday, ${who}!`);
+      setMomentStory(`Wishing ${who} a wonderful Birthday today!`);
+    } else if (occ.occasion_type === 'marriage_anniversary') {
+      setMomentTitle(`Happy ${label}, ${who}!`);
+      setMomentStory(`Wishing ${who} a joyful ${label} today!`);
+    } else {
+      setMomentTitle(`Congratulations on ${label}, ${who}!`);
+      setMomentStory(`Celebrating ${label} with ${who} today!`);
+    }
+    setMomentDate(getLocalTodayIsoDate());
+    setError('');
+    setNotice(`Pre-filled a wish for ${who}. Add photos or customize before posting.`);
+    window.requestAnimationFrame(() => {
+      composerTitleRef.current?.focus();
+      composerTitleRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+  };
 
   const loadGroups = async (preferId?: string) => {
     setLoading(true);
@@ -770,6 +823,7 @@ export function GroupsModal({
       setNotice('Joined private group!');
       setActiveTab('my_groups');
       await loadGroups(groupId ?? undefined);
+      onRefreshOccasions?.();
     } catch (err) {
       setError(formatCloudError(err, 'group'));
     } finally {
@@ -949,7 +1003,14 @@ export function GroupsModal({
                     <p className="groups-muted">No owned groups.</p>
                   ) : (
                     <div className="groups-list">
-                      {ownedGroups.map((g) => (
+                      {ownedGroups.map((g) => {
+                        const groupOccs = occasionsByGroupId[g.id] ?? [];
+                        const hasDot = Boolean(unreadGroupIds[g.id]) || groupOccs.length > 0;
+                        const dotTitle =
+                          groupOccs.length > 0
+                            ? groupOccs.map((o) => `Today is ${o.display_name}'s ${formatOccasionLabel(o)}`).join(' · ')
+                            : 'Unread group activity';
+                        return (
                         <button
                           type="button"
                           key={g.id}
@@ -967,8 +1028,12 @@ export function GroupsModal({
                             <div>
                               <strong>
                                 {g.name}
-                                {unreadGroupIds[g.id] && (
-                                  <span className="unread-green-dot" aria-label="Unread group activity" />
+                                {hasDot && (
+                                  <span
+                                    className="unread-green-dot"
+                                    title={dotTitle}
+                                    aria-label={dotTitle}
+                                  />
                                 )}
                               </strong>
                               <span>
@@ -977,7 +1042,8 @@ export function GroupsModal({
                             </div>
                           </div>
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
 
@@ -988,7 +1054,14 @@ export function GroupsModal({
                     <p className="groups-muted">No joined groups yet.</p>
                   ) : (
                     <div className="groups-list">
-                      {joinedGroups.map((g) => (
+                      {joinedGroups.map((g) => {
+                        const groupOccs = occasionsByGroupId[g.id] ?? [];
+                        const hasDot = Boolean(unreadGroupIds[g.id]) || groupOccs.length > 0;
+                        const dotTitle =
+                          groupOccs.length > 0
+                            ? groupOccs.map((o) => `Today is ${o.display_name}'s ${formatOccasionLabel(o)}`).join(' · ')
+                            : 'Unread group activity';
+                        return (
                         <button
                           type="button"
                           key={g.id}
@@ -1006,8 +1079,12 @@ export function GroupsModal({
                             <div>
                               <strong>
                                 {g.name}
-                                {unreadGroupIds[g.id] && (
-                                  <span className="unread-green-dot" aria-label="Unread group activity" />
+                                {hasDot && (
+                                  <span
+                                    className="unread-green-dot"
+                                    title={dotTitle}
+                                    aria-label={dotTitle}
+                                  />
                                 )}
                               </strong>
                               <span>
@@ -1016,7 +1093,8 @@ export function GroupsModal({
                             </div>
                           </div>
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </>
@@ -1085,10 +1163,45 @@ export function GroupsModal({
                     </span>
                   </div>
 
+                  {selectedGroupOccasions.length > 0 && (
+                    <div className="group-celebrations-card" role="region" aria-label="Today's Celebrations">
+                      <div className="group-celebrations-head">
+                        <Cake size={15} />
+                        <span>Today&apos;s Celebrations ({selectedGroupOccasions.length})</span>
+                      </div>
+                      <div className="group-celebrations-list">
+                        {selectedGroupOccasions.map((occ, idx) => {
+                          const label = formatOccasionLabel(occ);
+                          return (
+                            <div
+                              className="group-celebration-row"
+                              key={`${occ.user_id}-${occ.occasion_type}-${occ.occasion_label}-${idx}`}
+                            >
+                              <div className="group-celebration-info">
+                                <strong>
+                                  Today is {occ.display_name}&apos;s {label}
+                                </strong>
+                                <span className="group-celebration-badge">{label}</span>
+                              </div>
+                              <button
+                                type="button"
+                                className="share-chip group-wish-btn"
+                                onClick={() => handlePrefillWish(occ)}
+                              >
+                                <Sparkles size={12} /> Post wish
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="groups-section-title">Post a moment to {selectedGroup.name}</div>
                   <form className="group-moment-composer" onSubmit={(e) => void handlePostGroupMoment(e)}>
                     <div className="group-moment-row">
                       <input
+                        ref={composerTitleRef}
                         type="text"
                         placeholder="Moment title (e.g. Sunday dinner)"
                         value={momentTitle}
