@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileText,
   Film,
+  Flag,
   Lock,
   Mail,
   MapPin,
@@ -37,19 +38,23 @@ import {
   deleteGroupMoment,
   deleteGroupMomentReply,
   fetchBlockedGroupUsers,
+  fetchGroupContentReports,
   fetchGroupDetails,
   fetchGroupMembers,
   fetchUserGroups,
   formatCloudError,
   inspectSuspiciousLinks,
   removeGroupAvatar,
+  reportGroupContent,
   signStoragePaths,
   unblockGroupUser,
+  updateGroupReportStatus,
   uploadGroupAvatar,
 } from '../lib/cloudStore';
 import {
   GROUP_CATEGORIES,
   MAX_GROUP_ATTACHMENT_BYTES,
+  REPORT_REASON_PRESETS,
   categoryLabel,
   formatBytes,
   getAttachmentKind,
@@ -57,6 +62,7 @@ import {
   pad2,
   type EventCategory,
   type GroupBlockedUserRow,
+  type GroupContentReportRow,
   type GroupInviteRow,
   type GroupMemberProfile,
   type GroupMomentWithPhotos,
@@ -121,6 +127,11 @@ export function GroupsModal({
   const [members, setMembers] = useState<GroupMemberProfile[]>([]);
   const [memberAvatarUrls, setMemberAvatarUrls] = useState<Record<string, string>>({});
   const [blockedUsers, setBlockedUsers] = useState<GroupBlockedUserRow[]>([]);
+  const [openReports, setOpenReports] = useState<GroupContentReportRow[]>([]);
+  const [reportedTargetKeys, setReportedTargetKeys] = useState<Record<string, boolean>>({});
+  const [reportPickerKey, setReportPickerKey] = useState<string>('');
+  const [submittingReportKey, setSubmittingReportKey] = useState<string>('');
+  const [moderatingReportId, setModeratingReportId] = useState<string>('');
   const [knownUserLabels, setKnownUserLabels] = useState<Record<string, string>>({});
   const [confirmBlockUserId, setConfirmBlockUserId] = useState<string>('');
   const [blockingUserId, setBlockingUserId] = useState<string>('');
@@ -238,14 +249,16 @@ export function GroupsModal({
       setMembers([]);
       setMemberAvatarUrls({});
       setBlockedUsers([]);
+      setOpenReports([]);
       return;
     }
     if (!silent) setDetailsLoading(true);
     try {
-      const [detailsRes, membersRes, blockedRes] = await Promise.allSettled([
+      const [detailsRes, membersRes, blockedRes, reportsRes] = await Promise.allSettled([
         fetchGroupDetails(groupId),
         fetchGroupMembers(groupId),
         ownerFlag ? fetchBlockedGroupUsers(groupId) : Promise.resolve([] as GroupBlockedUserRow[]),
+        ownerFlag ? fetchGroupContentReports(groupId) : Promise.resolve([] as GroupContentReportRow[]),
       ]);
 
       if (detailsRes.status === 'fulfilled') {
@@ -280,6 +293,22 @@ export function GroupsModal({
       } else if (!silent) {
         setBlockedUsers([]);
       }
+
+      if (reportsRes.status === 'fulfilled') {
+        setOpenReports(reportsRes.value);
+        setReportedTargetKeys((prev) => {
+          const next = { ...prev };
+          for (const r of reportsRes.value) {
+            if (r.reporter_id === userId) {
+              if (r.moment_id) next[`moment:${r.moment_id}`] = true;
+              if (r.reply_id) next[`reply:${r.reply_id}`] = true;
+            }
+          }
+          return next;
+        });
+      } else if (!silent) {
+        setOpenReports([]);
+      }
     } finally {
       if (!silent) setDetailsLoading(false);
     }
@@ -303,6 +332,7 @@ export function GroupsModal({
         setMomentCategory(allowed ? grp.category : 'personal');
       }
       setConfirmBlockUserId('');
+      setReportPickerKey('');
       setLightboxState(null);
     }
   }, [selectedGroupId]);
@@ -586,6 +616,126 @@ export function GroupsModal({
       setError(formatCloudError(err, 'group'));
     } finally {
       setUnblockingUserId('');
+    }
+  };
+
+  const handleSubmitReport = async (
+    target: { momentId?: string; replyId?: string },
+    reason: string
+  ) => {
+    if (!selectedGroup) return;
+    const key = target.momentId ? `moment:${target.momentId}` : `reply:${target.replyId ?? ''}`;
+    setError('');
+    setNotice('');
+    setSubmittingReportKey(key);
+    try {
+      await reportGroupContent({
+        groupId: selectedGroup.id,
+        userId,
+        momentId: target.momentId ?? null,
+        replyId: target.replyId ?? null,
+        reason,
+      });
+      setReportedTargetKeys((prev) => ({ ...prev, [key]: true }));
+      setReportPickerKey('');
+      setNotice('Report sent to the group owner for review.');
+      if (isSelectedExactOwner) {
+        await loadDetails(selectedGroup.id, true, true);
+      }
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setSubmittingReportKey('');
+    }
+  };
+
+  const resolveReportTarget = (report: GroupContentReportRow) => {
+    if (report.moment_id) {
+      const found = groupMoments.find((item) => item.moment.id === report.moment_id);
+      const text = found
+        ? [found.moment.title, found.moment.story].filter(Boolean).join(' — ')
+        : 'Moment already deleted or unavailable.';
+      return {
+        kind: 'Moment' as const,
+        preview: text,
+        authorId: found?.moment.author_id ?? '',
+        momentItem: found ?? null,
+        replyId: null as string | null,
+      };
+    }
+
+    if (report.reply_id) {
+      for (const item of groupMoments) {
+        const rep = item.replies.find((r) => r.id === report.reply_id);
+        if (rep) {
+          return {
+            kind: 'Reply' as const,
+            preview: rep.body,
+            authorId: rep.author_id,
+            momentItem: null as GroupMomentWithPhotos | null,
+            replyId: rep.id,
+          };
+        }
+      }
+      return {
+        kind: 'Reply' as const,
+        preview: 'Reply already deleted or unavailable.',
+        authorId: '',
+        momentItem: null as GroupMomentWithPhotos | null,
+        replyId: report.reply_id,
+      };
+    }
+
+    return {
+      kind: 'Content' as const,
+      preview: 'Content unavailable.',
+      authorId: '',
+      momentItem: null as GroupMomentWithPhotos | null,
+      replyId: null as string | null,
+    };
+  };
+
+  const handleModerationAction = async (
+    report: GroupContentReportRow,
+    action: 'delete' | 'delete_block' | 'dismiss'
+  ) => {
+    if (!selectedGroup || !isSelectedExactOwner) return;
+    setError('');
+    setNotice('');
+    setModeratingReportId(report.id);
+    try {
+      if (action === 'dismiss') {
+        await updateGroupReportStatus(report.id, 'dismissed');
+        setNotice('Report dismissed.');
+        await loadDetails(selectedGroup.id, true, true);
+        return;
+      }
+
+      const target = resolveReportTarget(report);
+      if (target.momentItem) {
+        await deleteGroupMoment(target.momentItem.moment.id, target.momentItem.photos);
+      } else if (target.replyId) {
+        await deleteGroupMomentReply(target.replyId);
+      }
+
+      if (action === 'delete_block' && target.authorId && target.authorId !== userId) {
+        await blockGroupMember(selectedGroup.id, target.authorId);
+      }
+
+      await updateGroupReportStatus(report.id, 'removed');
+      setNotice(
+        action === 'delete_block' && target.authorId && target.authorId !== userId
+          ? 'Reported content deleted and author blocked.'
+          : 'Reported content deleted.'
+      );
+      await loadDetails(selectedGroup.id, true, true);
+      if (target.momentItem) {
+        onStorageChanged?.();
+      }
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setModeratingReportId('');
     }
   };
 
@@ -1092,6 +1242,76 @@ export function GroupsModal({
                   )}
 
                   {isSelectedExactOwner && (
+                    <div className="group-moderation-section">
+                      <div className="groups-section-title">
+                        Reported Messages ({openReports.length})
+                      </div>
+                      {openReports.length === 0 ? (
+                        <p className="groups-muted">No open reports in this group.</p>
+                      ) : (
+                        <div className="group-moderation-list">
+                          {openReports.map((rep) => {
+                            const target = resolveReportTarget(rep);
+                            const reporterLabel = rep.reporter_id
+                              ? resolveAuthor(rep.reporter_id).label
+                              : 'Group member';
+                            const canBlockAuthor = Boolean(target.authorId && target.authorId !== userId);
+                            const busy = moderatingReportId === rep.id;
+                            return (
+                              <div className="group-moderation-card" key={rep.id}>
+                                <div className="group-moderation-meta">
+                                  <span className="group-moderation-type">{target.kind}</span>
+                                  <span>
+                                    Reported by <strong>{reporterLabel}</strong>
+                                  </span>
+                                  <span className="group-moderation-reason">Reason: {rep.reason}</span>
+                                  {rep.created_at && <span>{formatReplyTime(rep.created_at)}</span>}
+                                </div>
+                                <p className="group-moderation-preview">
+                                  {target.preview.length > 220
+                                    ? `${target.preview.slice(0, 220)}…`
+                                    : target.preview}
+                                </p>
+                                <div className="group-moderation-actions">
+                                  <button
+                                    type="button"
+                                    className="remove-photo"
+                                    disabled={busy}
+                                    onClick={() => void handleModerationAction(rep, 'delete')}
+                                  >
+                                    <Trash2 size={11} /> Delete content
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="remove-photo danger"
+                                    disabled={busy || !canBlockAuthor}
+                                    title={
+                                      canBlockAuthor
+                                        ? 'Delete content and block the author'
+                                        : 'Author unavailable or is the group owner'
+                                    }
+                                    onClick={() => void handleModerationAction(rep, 'delete_block')}
+                                  >
+                                    <Ban size={11} /> Delete &amp; block author
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="share-chip"
+                                    disabled={busy}
+                                    onClick={() => void handleModerationAction(rep, 'dismiss')}
+                                  >
+                                    Dismiss
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {isSelectedExactOwner && (
                     <div className="group-blocked-section">
                       <div className="groups-section-title" style={{ marginTop: 14 }}>
                         Blocked users ({blockedUsers.length})
@@ -1165,6 +1385,25 @@ export function GroupsModal({
                                 >
                                   <Maximize2 size={12} /> View
                                 </button>
+                                {moment.author_id !== userId &&
+                                  (reportedTargetKeys[`moment:${moment.id}`] ? (
+                                    <span className="reported-pill" aria-label="Moment reported">
+                                      <Flag size={11} /> Reported
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="remove-photo report-trigger-btn"
+                                      aria-label={`Report ${moment.title}`}
+                                      onClick={() =>
+                                        setReportPickerKey((prev) =>
+                                          prev === `moment:${moment.id}` ? '' : `moment:${moment.id}`
+                                        )
+                                      }
+                                    >
+                                      <Flag size={12} /> Report
+                                    </button>
+                                  ))}
                                 {canDelete && (
                                   <button
                                     type="button"
@@ -1177,6 +1416,30 @@ export function GroupsModal({
                                 )}
                               </div>
                             </div>
+
+                            {reportPickerKey === `moment:${moment.id}` && moment.author_id !== userId && (
+                              <div className="report-reason-picker" role="group" aria-label="Report reason">
+                                <span className="report-reason-label">Report:</span>
+                                {REPORT_REASON_PRESETS.map((reason) => (
+                                  <button
+                                    key={reason}
+                                    type="button"
+                                    className="report-reason-chip"
+                                    disabled={submittingReportKey === `moment:${moment.id}`}
+                                    onClick={() => void handleSubmitReport({ momentId: moment.id }, reason)}
+                                  >
+                                    {reason}
+                                  </button>
+                                ))}
+                                <button
+                                  type="button"
+                                  className="remove-photo"
+                                  onClick={() => setReportPickerKey('')}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
 
                             <button
                               type="button"
@@ -1202,14 +1465,21 @@ export function GroupsModal({
                               </p>
                             )}
 
-                            {momentLinkScan.isSuspicious && (
+                            {momentLinkScan.flagged && (
                               <div className="suspicious-link-warning" role="alert">
                                 <span className="suspicious-red-dot" aria-hidden="true" />
                                 <ShieldAlert size={14} className="suspicious-shield-icon" />
-                                <span>
-                                  Warning: This message contains a suspicious or shortened link. Do not enter
-                                  passwords, OTPs, or payment details.
-                                </span>
+                                <div>
+                                  <span>
+                                    Warning: This message contains a suspicious or shortened link. Do not enter
+                                    passwords, OTPs, or payment details.
+                                  </span>
+                                  {momentLinkScan.reasons.length > 0 && (
+                                    <span className="suspicious-reasons-line">
+                                      Flagged for: {momentLinkScan.reasons.join(' · ')}
+                                    </span>
+                                  )}
+                                </div>
                               </div>
                             )}
 
@@ -1302,7 +1572,7 @@ export function GroupsModal({
                                         key={rep.id}
                                       >
                                         <div className="group-reply-meta">
-                                          {replyScan.isSuspicious && (
+                                          {replyScan.flagged && (
                                             <span
                                               className="suspicious-red-dot"
                                               title="Suspicious link detected"
@@ -1311,6 +1581,25 @@ export function GroupsModal({
                                           )}
                                           <strong>{repAuthor}</strong>
                                           <span>{formatReplyTime(rep.created_at)}</span>
+                                          {rep.author_id !== userId &&
+                                            (reportedTargetKeys[`reply:${rep.id}`] ? (
+                                              <span className="reported-pill reported-pill-sm">
+                                                <Flag size={10} /> Reported
+                                              </span>
+                                            ) : (
+                                              <button
+                                                type="button"
+                                                className="group-reply-report"
+                                                aria-label="Report reply"
+                                                onClick={() =>
+                                                  setReportPickerKey((prev) =>
+                                                    prev === `reply:${rep.id}` ? '' : `reply:${rep.id}`
+                                                  )
+                                                }
+                                              >
+                                                <Flag size={10} /> Report
+                                              </button>
+                                            ))}
                                           {canDeleteReply && (
                                             <button
                                               type="button"
@@ -1323,13 +1612,45 @@ export function GroupsModal({
                                           )}
                                         </div>
                                         <p>{rep.body}</p>
-                                        {replyScan.isSuspicious && (
+                                        {reportPickerKey === `reply:${rep.id}` && rep.author_id !== userId && (
+                                          <div className="report-reason-picker" role="group" aria-label="Report reply reason">
+                                            <span className="report-reason-label">Report:</span>
+                                            {REPORT_REASON_PRESETS.map((reason) => (
+                                              <button
+                                                key={reason}
+                                                type="button"
+                                                className="report-reason-chip"
+                                                disabled={submittingReportKey === `reply:${rep.id}`}
+                                                onClick={() =>
+                                                  void handleSubmitReport({ replyId: rep.id }, reason)
+                                                }
+                                              >
+                                                {reason}
+                                              </button>
+                                            ))}
+                                            <button
+                                              type="button"
+                                              className="remove-photo"
+                                              onClick={() => setReportPickerKey('')}
+                                            >
+                                              Cancel
+                                            </button>
+                                          </div>
+                                        )}
+                                        {replyScan.flagged && (
                                           <div className="suspicious-link-warning suspicious-reply-warning" role="alert">
                                             <ShieldAlert size={13} className="suspicious-shield-icon" />
-                                            <span>
-                                              Warning: This message contains a suspicious or shortened link. Do not
-                                              enter passwords, OTPs, or payment details.
-                                            </span>
+                                            <div>
+                                              <span>
+                                                Warning: This message contains a suspicious or shortened link. Do not
+                                                enter passwords, OTPs, or payment details.
+                                              </span>
+                                              {replyScan.reasons.length > 0 && (
+                                                <span className="suspicious-reasons-line">
+                                                  Flagged for: {replyScan.reasons.join(' · ')}
+                                                </span>
+                                              )}
+                                            </div>
                                           </div>
                                         )}
                                       </div>
@@ -1543,16 +1864,27 @@ export function GroupsModal({
                 <span>Shared by {resolveAuthor(lightboxItem.moment.author_id).label}</span>
               </div>
               {lightboxItem.moment.story && <p className="group-lightbox-story">{lightboxItem.moment.story}</p>}
-              {inspectSuspiciousLinks(`${lightboxItem.moment.title}\n${lightboxItem.moment.story}`).isSuspicious && (
-                <div className="suspicious-link-warning" style={{ marginTop: 12 }} role="alert">
-                  <span className="suspicious-red-dot" aria-hidden="true" />
-                  <ShieldAlert size={14} className="suspicious-shield-icon" />
-                  <span>
-                    Warning: This message contains a suspicious or shortened link. Do not enter passwords, OTPs, or
-                    payment details.
-                  </span>
-                </div>
-              )}
+              {(() => {
+                const scan = inspectSuspiciousLinks(`${lightboxItem.moment.title}\n${lightboxItem.moment.story}`);
+                if (!scan.flagged) return null;
+                return (
+                  <div className="suspicious-link-warning" style={{ marginTop: 12 }} role="alert">
+                    <span className="suspicious-red-dot" aria-hidden="true" />
+                    <ShieldAlert size={14} className="suspicious-shield-icon" />
+                    <div>
+                      <span>
+                        Warning: This message contains a suspicious or shortened link. Do not enter passwords, OTPs, or
+                        payment details.
+                      </span>
+                      {scan.reasons.length > 0 && (
+                        <span className="suspicious-reasons-line">
+                          Flagged for: {scan.reasons.join(' · ')}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>

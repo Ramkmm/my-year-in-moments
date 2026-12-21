@@ -324,3 +324,26 @@
 .suspicious-shield-icon{color:#dc2626;flex-shrink:0}
 .suspicious-link-warning{display:flex;align-items:flex-start;gap:7px;padding:8px 10px;border:1px solid #fca5a5;background:#fef2f2;color:#991b1b;font-size:11px;line-height:1.45;border-radius:2px}
 .suspicious-reply-warning{margin-top:6px;padding:6px 8px;font-size:10px}
+.suspicious-reasons-line{display:block;margin-top:3px;font-size:10px;color:#7f1d1d}
+
+.report-trigger-btn{color:#7c5268}
+.report-trigger-btn:hover{color:#9a2b2b;border-color:#e5b4b4}
+.group-reply-report{border:0;background:none;color:#7c5268;cursor:pointer;padding:1px 4px;font-size:10px;display:inline-flex;align-items:center;gap:3px}
+.group-reply-report:hover{color:#9a2b2b}
+.reported-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;font-size:10px;color:#6e6478;background:#f3eef6;border:1px solid #ded5e4;border-radius:2px}
+.reported-pill-sm{padding:1px 5px;font-size:9px}
+
+.report-reason-picker{margin:6px 0;padding:8px 10px;background:#faf5f7;border:1px solid #e7cfd6;display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.report-reason-label{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:#7f1d1d;margin-right:2px}
+.report-reason-chip{border:1px solid #dfbcc4;background:#fff;color:#4a2330;padding:4px 8px;font-size:10px;cursor:pointer;border-radius:2px}
+.report-reason-chip:hover:not(:disabled){border-color:#b91c1c;color:#991b1b;background:#fef2f2}
+.report-reason-chip:disabled{opacity:.6;cursor:wait}
+
+.group-moderation-section{margin-top:14px;padding:12px;border:1px solid #e8d3d8;background:#fdf8f9}
+.group-moderation-list{display:flex;flex-direction:column;gap:8px;margin-top:6px}
+.group-moderation-card{padding:10px;background:#fff;border:1px solid #e5d8df;display:flex;flex-direction:column;gap:6px}
+.group-moderation-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:11px;color:#5b5064}
+.group-moderation-type{padding:2px 6px;font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;background:#fef2f2;color:#991b1b;border:1px solid #fecaca}
+.group-moderation-reason{color:#991b1b;font-weight:600}
+.group-moderation-preview{margin:0;padding:6px 8px;background:#f8f5f9;border-left:2px solid #d1bcc9;font-size:11px;color:#2f2736;line-height:1.45;word-break:break-word}
+.group-moderation-actions{display:flex;flex-wrap:wrap;gap:6px}

@@ -203,6 +203,26 @@ export interface GroupBlockedUserRow {
   created_at?: string;
 }
 
+export const REPORT_REASON_PRESETS = [
+  'Suspicious link',
+  'Scam / forward spam',
+  'Harassment / unwanted',
+  'Other',
+] as const;
+
+export type ReportReasonPreset = (typeof REPORT_REASON_PRESETS)[number];
+
+export interface GroupContentReportRow {
+  id: string;
+  group_id: string;
+  moment_id?: string | null;
+  reply_id?: string | null;
+  reporter_id?: string | null;
+  reason: string;
+  status: string;
+  created_at?: string;
+}
+
 export type GroupMomentWithPhotos = {
   moment: GroupMomentRow;
   photos: GroupMomentPhotoRow[];

@@ -9,6 +9,7 @@ import {
   type CloudYearbookBundle,
   type EventCategory,
   type GroupBlockedUserRow,
+  type GroupContentReportRow,
   type GroupInviteRow,
   type GroupMemberProfile,
   type GroupMemberRow,
@@ -122,9 +123,15 @@ export function formatCloudError(
 
 const URL_SHORTENERS = ['bit.ly', 'tinyurl.com', 't.co', 'cutt.ly', 'rb.gy', 'is.gd'];
 const HIGH_RISK_TLDS = ['.zip', '.mov', '.top', '.click', '.xyz', '.loan'];
-const SUSPICIOUS_HTTP_KEYWORDS = /\b(login|signin|sign-in|bank|kyc|otp|prize|claim|verify|password|wallet|reward)\b/i;
+const SUSPICIOUS_HTTP_KEYWORDS =
+  /\b(login|signin|sign-in|bank|kyc|otp|upi|pin|password|prize|claim|reward|bonus|refund|bill|electricity|challan|update|verify|urgent|suspended|blocked|apk)\b/i;
+const CHAT_SCAM_LINKS = /(?:chat\.whatsapp\.com|whatsapp\.com|t\.me\/\+|t\.me\/joinchat\/|telegram\.me)/i;
+const CHAT_SCAM_TOPICS = /\b(money|job|jobs|task|tasks|crypto|investment|invest|loan|loans|giveaway)\b/i;
+const FORWARD_BAIT_PHRASES =
+  /(?:\bforward\s+to\s+\d+|\bshare\s+with\s+\d+|\bfree\s+recharge\b|\bpart[-\s]?time\s+job\b|\bdaily\s+income\b|\bguaranteed\s+return\b|\bkyc\s+expire[sd]?\b|\baccount\s+will\s+be\s+blocked\b)/i;
 
 export type LinkScanResult = {
+  flagged: boolean;
   isSuspicious: boolean;
   reasons: string[];
   flaggedUrls: string[];
@@ -132,7 +139,7 @@ export type LinkScanResult = {
 
 export function inspectSuspiciousLinks(text: string): LinkScanResult {
   if (!text || !text.trim()) {
-    return { isSuspicious: false, reasons: [], flaggedUrls: [] };
+    return { flagged: false, isSuspicious: false, reasons: [], flaggedUrls: [] };
   }
 
   const candidates = new Set<string>();
@@ -140,8 +147,9 @@ export function inspectSuspiciousLinks(text: string): LinkScanResult {
   for (const m of schemeMatches) candidates.add(m);
 
   const bareMatches =
-    text.match(/\b(?:www\.|(?:[a-z0-9-]+\.)+(?:com|net|org|io|ly|co|gd|gy|zip|mov|top|click|xyz|loan))(?:\/[^\s<>"')\]}]*)?/gi) ??
-    [];
+    text.match(
+      /\b(?:www\.|(?:[a-z0-9-]+\.)+(?:com|net|org|io|me|ly|co|gd|gy|in|app|info|site|online|zip|mov|top|click|xyz|loan))(?:\/[^\s<>"')\]}]*)?/gi
+    ) ?? [];
   for (const m of bareMatches) {
     if (!Array.from(candidates).some((c) => c.includes(m))) {
       candidates.add(`https://${m}`);
@@ -149,9 +157,10 @@ export function inspectSuspiciousLinks(text: string): LinkScanResult {
   }
 
   const reasons = new Set<string>();
-  const flaggedUrls: string[] = [];
+  const flaggedUrls = new Set<string>();
+  const allUrls = Array.from(candidates);
 
-  for (const rawUrl of candidates) {
+  for (const rawUrl of allUrls) {
     let parsed: URL;
     try {
       parsed = new URL(rawUrl);
@@ -160,6 +169,7 @@ export function inspectSuspiciousLinks(text: string): LinkScanResult {
     }
 
     const host = parsed.hostname.toLowerCase();
+    const isLocalHost = host === 'localhost' || host === '127.0.0.1';
     const isShortener = URL_SHORTENERS.some((d) => host === d || host.endsWith(`.${d}`));
     const isRawIp =
       /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) ||
@@ -169,39 +179,61 @@ export function inspectSuspiciousLinks(text: string): LinkScanResult {
     const hasHighRiskTld = HIGH_RISK_TLDS.some((tld) => host.endsWith(tld));
     const isInsecureHttpWithSensitiveWord =
       parsed.protocol === 'http:' &&
+      !isLocalHost &&
       (SUSPICIOUS_HTTP_KEYWORDS.test(rawUrl) || SUSPICIOUS_HTTP_KEYWORDS.test(text));
+    const isApkDownload =
+      parsed.pathname.toLowerCase().endsWith('.apk') || /\.apk(?:$|[?#])/i.test(rawUrl);
+    const isChatInviteScam =
+      CHAT_SCAM_LINKS.test(rawUrl) && CHAT_SCAM_TOPICS.test(text);
 
-    let flagged = false;
+    let urlFlagged = false;
     if (isShortener) {
-      reasons.add('URL shortener');
-      flagged = true;
+      reasons.add('Shortened URL (hides final destination)');
+      urlFlagged = true;
     }
     if (isRawIp) {
       reasons.add('Raw IP-address URL');
-      flagged = true;
+      urlFlagged = true;
     }
     if (isPunycode) {
       reasons.add('Punycode domain (xn--)');
-      flagged = true;
+      urlFlagged = true;
     }
     if (hasHighRiskTld) {
       reasons.add('High-risk domain TLD');
-      flagged = true;
+      urlFlagged = true;
     }
     if (isInsecureHttpWithSensitiveWord) {
-      reasons.add('Unencrypted http:// link with sensitive keyword');
-      flagged = true;
+      reasons.add('Unencrypted http:// link with sensitive action or account keywords');
+      urlFlagged = true;
+    }
+    if (isApkDownload) {
+      reasons.add('Direct Android package (.apk) download link');
+      urlFlagged = true;
+    }
+    if (isChatInviteScam) {
+      reasons.add('External chat/invite link paired with money, job, crypto, or giveaway terms');
+      urlFlagged = true;
     }
 
-    if (flagged) {
-      flaggedUrls.push(rawUrl);
+    if (urlFlagged) {
+      flaggedUrls.add(rawUrl);
     }
   }
 
+  if (allUrls.length > 0 && FORWARD_BAIT_PHRASES.test(text)) {
+    reasons.add('Common forward-scam or urgency bait paired with a link');
+    for (const url of allUrls) {
+      flaggedUrls.add(url);
+    }
+  }
+
+  const flagged = reasons.size > 0 || flaggedUrls.size > 0;
   return {
-    isSuspicious: flaggedUrls.length > 0,
+    flagged,
+    isSuspicious: flagged,
     reasons: Array.from(reasons),
-    flaggedUrls,
+    flaggedUrls: Array.from(flaggedUrls),
   };
 }
 
@@ -1586,4 +1618,92 @@ export function describePlanSummary(profile: ProfileRow, limits: Record<PlanTier
   return `${profile.plan.toUpperCase()} · ${formatBytes(profile.storage_used_bytes)} / ${formatBytes(
     limit.storage_limit_bytes
   )}`;
+}
+
+function normalizeGroupContentReportRow(row: Record<string, unknown>): GroupContentReportRow {
+  const reporterRaw = row.reporter_id ?? row.reported_by ?? row.user_id ?? null;
+  return {
+    id: String(row.id),
+    group_id: String(row.group_id),
+    moment_id: row.moment_id ? String(row.moment_id) : null,
+    reply_id: row.reply_id ? String(row.reply_id) : null,
+    reporter_id: reporterRaw ? String(reporterRaw) : null,
+    reason: String(row.reason ?? ''),
+    status: String(row.status ?? 'open'),
+    created_at: row.created_at ? String(row.created_at) : undefined,
+  };
+}
+
+export async function reportGroupContent(input: {
+  groupId: string;
+  userId: string;
+  momentId?: string | null;
+  replyId?: string | null;
+  reason: string;
+}): Promise<GroupContentReportRow> {
+  const supabase = requireSupabase();
+  const reason = input.reason.trim() || 'Other';
+  const baseTarget: Record<string, unknown> = {
+    group_id: input.groupId,
+    reason,
+    ...(input.momentId ? { moment_id: input.momentId } : {}),
+    ...(input.replyId ? { reply_id: input.replyId } : {}),
+  };
+
+  const candidates: Record<string, unknown>[] = [
+    { ...baseTarget, reporter_id: input.userId },
+    { ...baseTarget, reported_by: input.userId },
+    { ...baseTarget, user_id: input.userId },
+    baseTarget,
+  ];
+
+  let lastErr: unknown = null;
+  for (const payload of candidates) {
+    const res = await supabase
+      .from('group_content_reports')
+      .insert(payload)
+      .select('*')
+      .single<Record<string, unknown>>();
+    if (!res.error && res.data) {
+      return normalizeGroupContentReportRow(res.data);
+    }
+    lastErr = res.error;
+    if (!isMissingColumnError(res.error)) {
+      throw new Error(formatCloudError(res.error, 'group'));
+    }
+  }
+
+  throw new Error(formatCloudError(lastErr, 'group'));
+}
+
+export async function fetchGroupContentReports(groupId: string): Promise<GroupContentReportRow[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from('group_content_reports')
+    .select('*')
+    .eq('group_id', groupId)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    throw new Error(formatCloudError(error, 'group'));
+  }
+
+  return ((data ?? []) as Record<string, unknown>[])
+    .map(normalizeGroupContentReportRow)
+    .filter((r) => !r.status || r.status.toLowerCase() === 'open');
+}
+
+export async function updateGroupReportStatus(
+  reportId: string,
+  status: 'removed' | 'dismissed'
+): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase
+    .from('group_content_reports')
+    .update({ status })
+    .eq('id', reportId);
+
+  if (error) {
+    throw new Error(formatCloudError(error, 'group'));
+  }
 }
