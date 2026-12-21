@@ -60,7 +60,10 @@ function normalizeProfileRow(raw: ProfileRow): ProfileRow {
   };
 }
 
-export function formatCloudError(err: unknown, context: 'upload' | 'group' | 'general' = 'general'): string {
+export function formatCloudError(
+  err: unknown,
+  context: 'upload' | 'group' | 'group_create' | 'general' = 'general'
+): string {
   const message =
     err instanceof Error
       ? err.message
@@ -91,11 +94,12 @@ export function formatCloudError(err: unknown, context: 'upload' | 'group' | 'ge
   }
 
   if (
-    context === 'group' &&
-    (lower.includes('group') ||
-      lower.includes('free') ||
+    context === 'group_create' &&
+    (lower.includes('free') ||
       lower.includes('plan') ||
       lower.includes('limit') ||
+      lower.includes('can_create_groups') ||
+      lower.includes('max_private_groups') ||
       lower.includes('row-level security') ||
       lower.includes('permission') ||
       lower.includes('policy'))
@@ -103,7 +107,102 @@ export function formatCloudError(err: unknown, context: 'upload' | 'group' | 'ge
     return `Private groups require a Pro or Prime plan, or you have reached your plan's group limit (${message}). Upgrade your plan to create more private groups.`;
   }
 
+  if (
+    context === 'group' &&
+    (lower.includes('can_create_groups') ||
+      lower.includes('max_private_groups') ||
+      lower.includes('pro or prime') ||
+      lower.includes('free plan'))
+  ) {
+    return `Private groups require a Pro or Prime plan, or you have reached your plan's group limit (${message}). Upgrade your plan to create more private groups.`;
+  }
+
   return message || 'Request failed. Please try again.';
+}
+
+const URL_SHORTENERS = ['bit.ly', 'tinyurl.com', 't.co', 'cutt.ly', 'rb.gy', 'is.gd'];
+const HIGH_RISK_TLDS = ['.zip', '.mov', '.top', '.click', '.xyz', '.loan'];
+const SUSPICIOUS_HTTP_KEYWORDS = /\b(login|signin|sign-in|bank|kyc|otp|prize|claim|verify|password|wallet|reward)\b/i;
+
+export type LinkScanResult = {
+  isSuspicious: boolean;
+  reasons: string[];
+  flaggedUrls: string[];
+};
+
+export function inspectSuspiciousLinks(text: string): LinkScanResult {
+  if (!text || !text.trim()) {
+    return { isSuspicious: false, reasons: [], flaggedUrls: [] };
+  }
+
+  const candidates = new Set<string>();
+  const schemeMatches = text.match(/\bhttps?:\/\/[^\s<>"')\]}]+/gi) ?? [];
+  for (const m of schemeMatches) candidates.add(m);
+
+  const bareMatches =
+    text.match(/\b(?:www\.|(?:[a-z0-9-]+\.)+(?:com|net|org|io|ly|co|gd|gy|zip|mov|top|click|xyz|loan))(?:\/[^\s<>"')\]}]*)?/gi) ??
+    [];
+  for (const m of bareMatches) {
+    if (!Array.from(candidates).some((c) => c.includes(m))) {
+      candidates.add(`https://${m}`);
+    }
+  }
+
+  const reasons = new Set<string>();
+  const flaggedUrls: string[] = [];
+
+  for (const rawUrl of candidates) {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      continue;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const isShortener = URL_SHORTENERS.some((d) => host === d || host.endsWith(`.${d}`));
+    const isRawIp =
+      /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) ||
+      (host.startsWith('[') && host.endsWith(']')) ||
+      host.includes(':');
+    const isPunycode = host.split('.').some((label) => label.startsWith('xn--'));
+    const hasHighRiskTld = HIGH_RISK_TLDS.some((tld) => host.endsWith(tld));
+    const isInsecureHttpWithSensitiveWord =
+      parsed.protocol === 'http:' &&
+      (SUSPICIOUS_HTTP_KEYWORDS.test(rawUrl) || SUSPICIOUS_HTTP_KEYWORDS.test(text));
+
+    let flagged = false;
+    if (isShortener) {
+      reasons.add('URL shortener');
+      flagged = true;
+    }
+    if (isRawIp) {
+      reasons.add('Raw IP-address URL');
+      flagged = true;
+    }
+    if (isPunycode) {
+      reasons.add('Punycode domain (xn--)');
+      flagged = true;
+    }
+    if (hasHighRiskTld) {
+      reasons.add('High-risk domain TLD');
+      flagged = true;
+    }
+    if (isInsecureHttpWithSensitiveWord) {
+      reasons.add('Unencrypted http:// link with sensitive keyword');
+      flagged = true;
+    }
+
+    if (flagged) {
+      flaggedUrls.push(rawUrl);
+    }
+  }
+
+  return {
+    isSuspicious: flaggedUrls.length > 0,
+    reasons: Array.from(reasons),
+    flaggedUrls,
+  };
 }
 
 function extensionForMime(mime: string, fallbackName?: string): string {
@@ -849,7 +948,7 @@ export async function createPrivateGroup(
     .single<PrivateGroupRow>();
 
   if (groupErr || !group) {
-    throw new Error(formatCloudError(groupErr, 'group'));
+    throw new Error(formatCloudError(groupErr, 'group_create'));
   }
 
   // Database trigger on_private_group_created automatically inserts (group_id, owner_id, 'owner') into group_members.
@@ -1339,12 +1438,15 @@ export async function fetchBlockedGroupUsers(groupId: string): Promise<GroupBloc
 
 export async function unblockGroupUser(groupId: string, targetUserId: string): Promise<void> {
   const supabase = requireSupabase();
-  const { error } = await supabase
-    .from('group_blocked_users')
-    .delete()
-    .eq('group_id', groupId)
-    .eq('user_id', targetUserId);
-  if (error) throw new Error(formatCloudError(error, 'group'));
+  try {
+    const { error } = await supabase.rpc('unblock_group_member', {
+      p_group_id: groupId,
+      p_target_user_id: targetUserId,
+    });
+    if (error) throw new Error(formatCloudError(error, 'group'));
+  } catch (err) {
+    throw new Error(formatCloudError(err, 'group'));
+  }
 }
 
 export async function createGroupInvite(

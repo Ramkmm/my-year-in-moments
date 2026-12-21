@@ -313,3 +313,14 @@
 .group-lightbox-details{padding:20px 24px}
 .group-lightbox-details h3{font:600 22px Manrope,sans-serif;letter-spacing:-.04em;margin:6px 0 8px}
 .group-lightbox-story{font-size:13px;line-height:1.65;color:#3d3545;margin:8px 0 0;white-space:pre-wrap}
+
+
+.nav-groups-btn{position:relative}
+.unread-green-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#16a34a;box-shadow:0 0 0 2px rgba(22,163,74,.25);margin-left:6px;vertical-align:middle;flex-shrink:0}
+.group-list-row strong{display:inline-flex;align-items:center}
+
+.has-suspicious-link{border-color:#fca5a5}
+.suspicious-red-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#dc2626;flex-shrink:0}
+.suspicious-shield-icon{color:#dc2626;flex-shrink:0}
+.suspicious-link-warning{display:flex;align-items:flex-start;gap:7px;padding:8px 10px;border:1px solid #fca5a5;background:#fef2f2;color:#991b1b;font-size:11px;line-height:1.45;border-radius:2px}
+.suspicious-reply-warning{margin-top:6px;padding:6px 8px;font-size:10px}

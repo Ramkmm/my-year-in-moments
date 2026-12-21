@@ -18,6 +18,7 @@ import {
   MessageSquare,
   Plus,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -40,6 +41,7 @@ import {
   fetchGroupMembers,
   fetchUserGroups,
   formatCloudError,
+  inspectSuspiciousLinks,
   removeGroupAvatar,
   signStoragePaths,
   unblockGroupUser,
@@ -87,6 +89,10 @@ export function GroupsModal({
   profile,
   planLimit,
   initialInviteToken,
+  unreadGroupIds,
+  lastGroupActivity,
+  onActiveGroupChange,
+  onMomentsLoaded,
   onClose,
   onConsumeInviteToken,
   onStorageChanged,
@@ -95,6 +101,10 @@ export function GroupsModal({
   profile: ProfileRow;
   planLimit: PlanLimitRow;
   initialInviteToken: string;
+  unreadGroupIds: Record<string, boolean>;
+  lastGroupActivity: { groupId: string; ts: number } | null;
+  onActiveGroupChange: (groupId: string) => void;
+  onMomentsLoaded: (groupId: string, momentIds: string[]) => void;
   onClose: () => void;
   onConsumeInviteToken: () => void;
   onStorageChanged?: () => void;
@@ -220,7 +230,7 @@ export function GroupsModal({
     void loadGroups();
   }, [userId]);
 
-  const loadDetails = async (groupId: string, ownerFlag: boolean) => {
+  const loadDetails = async (groupId: string, ownerFlag: boolean, silent = false) => {
     if (!groupId) {
       setGroupMoments([]);
       setInvites([]);
@@ -230,7 +240,7 @@ export function GroupsModal({
       setBlockedUsers([]);
       return;
     }
-    setDetailsLoading(true);
+    if (!silent) setDetailsLoading(true);
     try {
       const [detailsRes, membersRes, blockedRes] = await Promise.allSettled([
         fetchGroupDetails(groupId),
@@ -242,7 +252,11 @@ export function GroupsModal({
         setGroupMoments(detailsRes.value.moments);
         setInvites(detailsRes.value.invites);
         setMomentPhotoUrls(detailsRes.value.signedUrls);
-      } else {
+        onMomentsLoaded(
+          groupId,
+          detailsRes.value.moments.map((m) => m.moment.id)
+        );
+      } else if (!silent) {
         setError(formatCloudError(detailsRes.reason, 'group'));
       }
 
@@ -256,20 +270,28 @@ export function GroupsModal({
           }
           return next;
         });
-      } else {
+      } else if (!silent) {
         setMembers([]);
         setMemberAvatarUrls({});
       }
 
       if (blockedRes.status === 'fulfilled') {
         setBlockedUsers(blockedRes.value);
-      } else {
+      } else if (!silent) {
         setBlockedUsers([]);
       }
     } finally {
-      setDetailsLoading(false);
+      if (!silent) setDetailsLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (activeTab === 'my_groups' && selectedGroupId) {
+      onActiveGroupChange(selectedGroupId);
+    } else {
+      onActiveGroupChange('');
+    }
+  }, [activeTab, selectedGroupId]);
 
   useEffect(() => {
     if (selectedGroupId) {
@@ -284,6 +306,14 @@ export function GroupsModal({
       setLightboxState(null);
     }
   }, [selectedGroupId]);
+
+  // Refresh the currently open group's feed in place when Realtime delivers activity from another user.
+  useEffect(() => {
+    if (!lastGroupActivity) return;
+    if (lastGroupActivity.groupId === selectedGroupId) {
+      void loadDetails(selectedGroupId, isSelectedExactOwner, true);
+    }
+  }, [lastGroupActivity]);
 
   // Lightbox keyboard handling (Escape, ArrowLeft, ArrowRight)
   const lightboxItem = useMemo(
@@ -785,7 +815,12 @@ export function GroupsModal({
                               )}
                             </div>
                             <div>
-                              <strong>{g.name}</strong>
+                              <strong>
+                                {g.name}
+                                {unreadGroupIds[g.id] && (
+                                  <span className="unread-green-dot" aria-label="Unread group activity" />
+                                )}
+                              </strong>
                               <span>
                                 {categoryLabel(g.category)} · {g.role}
                               </span>
@@ -819,7 +854,12 @@ export function GroupsModal({
                               )}
                             </div>
                             <div>
-                              <strong>{g.name}</strong>
+                              <strong>
+                                {g.name}
+                                {unreadGroupIds[g.id] && (
+                                  <span className="unread-green-dot" aria-label="Unread group activity" />
+                                )}
+                              </strong>
                               <span>
                                 {categoryLabel(g.category)} · {g.role}
                               </span>
@@ -1097,9 +1137,13 @@ export function GroupsModal({
                         const { moment, photos, replies } = item;
                         const canDelete = isSelectedExactOwner || moment.author_id === userId;
                         const { label: authorLabel, avatarSrc: authorAvatarSrc } = resolveAuthor(moment.author_id);
+                        const momentLinkScan = inspectSuspiciousLinks(`${moment.title}\n${moment.story}`);
 
                         return (
-                          <article className="group-moment-card" key={moment.id}>
+                          <article
+                            className={`group-moment-card ${momentLinkScan.isSuspicious ? 'has-suspicious-link' : ''}`}
+                            key={moment.id}
+                          >
                             <div className="group-shared-top">
                               <div className="group-shared-meta">
                                 {categoryLabel(moment.category)}
@@ -1156,6 +1200,17 @@ export function GroupsModal({
                               >
                                 {moment.story}
                               </p>
+                            )}
+
+                            {momentLinkScan.isSuspicious && (
+                              <div className="suspicious-link-warning" role="alert">
+                                <span className="suspicious-red-dot" aria-hidden="true" />
+                                <ShieldAlert size={14} className="suspicious-shield-icon" />
+                                <span>
+                                  Warning: This message contains a suspicious or shortened link. Do not enter
+                                  passwords, OTPs, or payment details.
+                                </span>
+                              </div>
                             )}
 
                             {photos.length > 0 && (
@@ -1240,9 +1295,20 @@ export function GroupsModal({
                                   {replies.map((rep) => {
                                     const { label: repAuthor } = resolveAuthor(rep.author_id);
                                     const canDeleteReply = isSelectedExactOwner || rep.author_id === userId;
+                                    const replyScan = inspectSuspiciousLinks(rep.body);
                                     return (
-                                      <div className="group-reply-item" key={rep.id}>
+                                      <div
+                                        className={`group-reply-item ${replyScan.isSuspicious ? 'has-suspicious-link' : ''}`}
+                                        key={rep.id}
+                                      >
                                         <div className="group-reply-meta">
+                                          {replyScan.isSuspicious && (
+                                            <span
+                                              className="suspicious-red-dot"
+                                              title="Suspicious link detected"
+                                              aria-label="Suspicious link"
+                                            />
+                                          )}
                                           <strong>{repAuthor}</strong>
                                           <span>{formatReplyTime(rep.created_at)}</span>
                                           {canDeleteReply && (
@@ -1257,6 +1323,15 @@ export function GroupsModal({
                                           )}
                                         </div>
                                         <p>{rep.body}</p>
+                                        {replyScan.isSuspicious && (
+                                          <div className="suspicious-link-warning suspicious-reply-warning" role="alert">
+                                            <ShieldAlert size={13} className="suspicious-shield-icon" />
+                                            <span>
+                                              Warning: This message contains a suspicious or shortened link. Do not
+                                              enter passwords, OTPs, or payment details.
+                                            </span>
+                                          </div>
+                                        )}
                                       </div>
                                     );
                                   })}
@@ -1468,6 +1543,16 @@ export function GroupsModal({
                 <span>Shared by {resolveAuthor(lightboxItem.moment.author_id).label}</span>
               </div>
               {lightboxItem.moment.story && <p className="group-lightbox-story">{lightboxItem.moment.story}</p>}
+              {inspectSuspiciousLinks(`${lightboxItem.moment.title}\n${lightboxItem.moment.story}`).isSuspicious && (
+                <div className="suspicious-link-warning" style={{ marginTop: 12 }} role="alert">
+                  <span className="suspicious-red-dot" aria-hidden="true" />
+                  <ShieldAlert size={14} className="suspicious-shield-icon" />
+                  <span>
+                    Warning: This message contains a suspicious or shortened link. Do not enter passwords, OTPs, or
+                    payment details.
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         </div>

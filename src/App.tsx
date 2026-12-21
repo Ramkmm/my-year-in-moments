@@ -51,6 +51,7 @@ import {
   describePlanSummary,
   extractInviteToken,
   fetchProfileAndLimits,
+  fetchUserGroups,
   fetchUserYearbooks,
   formatCloudError,
   importLocalStoryToCloud,
@@ -249,6 +250,12 @@ function MainApp({
   // Modals & UI state
   const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(null);
   const [groupsOpen, setGroupsOpen] = useState<boolean>(false);
+  const [unreadGroupIds, setUnreadGroupIds] = useState<Record<string, boolean>>({});
+  const [lastGroupActivity, setLastGroupActivity] = useState<{ groupId: string; ts: number } | null>(null);
+  const groupsOpenRef = useRef<boolean>(false);
+  const activeViewedGroupIdRef = useRef<string>('');
+  const userGroupIdsRef = useRef<Set<string>>(new Set());
+  const momentToGroupRef = useRef<Map<string, string>>(new Map());
   const [profileOpen, setProfileOpen] = useState<boolean>(false);
   const [avatarSignedUrl, setAvatarSignedUrl] = useState<string>('');
   const [newYearbookOpen, setNewYearbookOpen] = useState<boolean>(false);
@@ -271,6 +278,13 @@ function MainApp({
   useEffect(() => {
     localPhotoUrlsRef.current = localPhotoUrls;
   }, [localPhotoUrls]);
+
+  useEffect(() => {
+    groupsOpenRef.current = groupsOpen;
+    if (!groupsOpen) {
+      activeViewedGroupIdRef.current = '';
+    }
+  }, [groupsOpen]);
 
   // Load local IndexedDB photos when signed out (or for fallback mode)
   useEffect(() => {
@@ -313,6 +327,11 @@ function MainApp({
         fetchProfileAndLimits(user.id),
         fetchUserYearbooks(user.id),
       ]);
+      void fetchUserGroups(user.id)
+        .then((groupList) => {
+          userGroupIdsRef.current = new Set(groupList.map((g) => g.id));
+        })
+        .catch(() => {});
       const signedAvatar = await signAvatarUrl(prof.avatar_url).catch(() => '');
       setProfile(prof);
       setAvatarSignedUrl(signedAvatar);
@@ -387,6 +406,11 @@ function MainApp({
         setPendingLocalDraft(null);
         setMigrationDismissed(false);
         setGroupsOpen(false);
+        setUnreadGroupIds({});
+        setLastGroupActivity(null);
+        activeViewedGroupIdRef.current = '';
+        userGroupIdsRef.current.clear();
+        momentToGroupRef.current.clear();
         setProfileOpen(false);
         setEditorOpen(false);
         setIsFullscreen(false);
@@ -678,6 +702,90 @@ function MainApp({
     }
   }, [authReady, authUser, profile, activePlanLimit, initialInviteToken]);
 
+  // Realtime group-activity subscription (respecting Pro/Prime group_notifications_enabled).
+  useEffect(() => {
+    if (!supabase || !authUser || !profile) return;
+    const isProOrPrime = profile.plan === 'pro' || profile.plan === 'prime';
+    if (isProOrPrime && !profile.group_notifications_enabled) {
+      setUnreadGroupIds({});
+      return;
+    }
+
+    const client = supabase;
+    const handleIncomingGroupActivity = async (groupId: string, authorId: string) => {
+      if (!groupId || authorId === authUser.id) return;
+
+      if (!userGroupIdsRef.current.has(groupId)) {
+        try {
+          const latestGroups = await fetchUserGroups(authUser.id);
+          userGroupIdsRef.current = new Set(latestGroups.map((g) => g.id));
+        } catch {
+          return;
+        }
+      }
+
+      if (!userGroupIdsRef.current.has(groupId)) return;
+
+      setLastGroupActivity({ groupId, ts: Date.now() });
+      const currentlyViewing = groupsOpenRef.current && activeViewedGroupIdRef.current === groupId;
+      if (!currentlyViewing) {
+        setUnreadGroupIds((prev) => (prev[groupId] ? prev : { ...prev, [groupId]: true }));
+      }
+    };
+
+    const channel = client
+      .channel('group-activity')
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'group_moments' },
+        (payload) => {
+          const row = (payload.new ?? {}) as Record<string, unknown>;
+          const groupId = String(row.group_id ?? '');
+          const momentId = String(row.id ?? '');
+          const authorId = String(row.author_id ?? row.created_by ?? row.owner_id ?? row.user_id ?? '');
+          if (momentId && groupId) {
+            momentToGroupRef.current.set(momentId, groupId);
+          }
+          void handleIncomingGroupActivity(groupId, authorId);
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'group_moment_replies' },
+        (payload) => {
+          const row = (payload.new ?? {}) as Record<string, unknown>;
+          const momentId = String(row.moment_id ?? row.group_moment_id ?? '');
+          const authorId = String(row.author_id ?? row.user_id ?? row.created_by ?? '');
+          if (!momentId || authorId === authUser.id) return;
+
+          const cachedGroupId = momentToGroupRef.current.get(momentId);
+          if (cachedGroupId) {
+            void handleIncomingGroupActivity(cachedGroupId, authorId);
+            return;
+          }
+
+          void client
+            .from('group_moments')
+            .select('group_id')
+            .eq('id', momentId)
+            .maybeSingle<{ group_id: string }>()
+            .then(({ data }) => {
+              if (data?.group_id) {
+                momentToGroupRef.current.set(momentId, data.group_id);
+                void handleIncomingGroupActivity(data.group_id, authorId);
+              }
+            });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void client.removeChannel(channel);
+    };
+  }, [authUser, profile?.id, profile?.plan, profile?.group_notifications_enabled]);
+
+  const hasUnreadGroups = Object.values(unreadGroupIds).some(Boolean);
+
   return (
     <main className="min-h-screen overflow-hidden">
       <nav className="site-nav page-pad" aria-label="Main navigation">
@@ -717,8 +825,9 @@ function MainApp({
                   <Cloud size={12} /> {describePlanSummary(profile, planLimits!)}
                 </span>
               )}
-              <button type="button" className="nav-auth-btn" onClick={() => setGroupsOpen(true)}>
+              <button type="button" className="nav-auth-btn nav-groups-btn" onClick={() => setGroupsOpen(true)}>
                 <Users size={13} /> Groups
+                {hasUnreadGroups && <span className="unread-green-dot" aria-label="New group activity" />}
               </button>
               <button type="button" className="nav-auth-btn" onClick={() => setProfileOpen(true)}>
                 {avatarSignedUrl ? (
@@ -743,8 +852,9 @@ function MainApp({
           )}
           {isSupabaseConfigured && authUser && (
             <>
-              <button type="button" className="mobile-edit-pill" onClick={() => setGroupsOpen(true)}>
+              <button type="button" className="mobile-edit-pill nav-groups-btn" onClick={() => setGroupsOpen(true)}>
                 <Users size={12} /> Groups
+                {hasUnreadGroups && <span className="unread-green-dot" aria-label="New group activity" />}
               </button>
               <button type="button" className="mobile-edit-pill" onClick={() => setProfileOpen(true)} aria-label="Profile">
                 <UserIcon size={12} />
@@ -1495,6 +1605,26 @@ function MainApp({
             profile={profile}
             planLimit={activePlanLimit}
             initialInviteToken={initialInviteToken}
+            unreadGroupIds={unreadGroupIds}
+            lastGroupActivity={lastGroupActivity}
+            onActiveGroupChange={(groupId) => {
+              activeViewedGroupIdRef.current = groupId;
+              if (groupId) {
+                userGroupIdsRef.current.add(groupId);
+                setUnreadGroupIds((prev) => {
+                  if (!prev[groupId]) return prev;
+                  const copy = { ...prev };
+                  delete copy[groupId];
+                  return copy;
+                });
+              }
+            }}
+            onMomentsLoaded={(groupId, momentIds) => {
+              userGroupIdsRef.current.add(groupId);
+              for (const mid of momentIds) {
+                momentToGroupRef.current.set(mid, groupId);
+              }
+            }}
             onClose={() => setGroupsOpen(false)}
             onConsumeInviteToken={onConsumeInviteToken}
             onStorageChanged={() => {
