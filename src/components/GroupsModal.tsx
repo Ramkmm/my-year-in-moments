@@ -1,13 +1,24 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
 import {
+  ArrowLeft,
+  ArrowRight,
+  Ban,
   Camera,
   Check,
   Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  Film,
   Lock,
   Mail,
   MapPin,
+  Maximize2,
+  MessageSquare,
   Plus,
+  Send,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
@@ -17,22 +28,33 @@ import {
 } from 'lucide-react';
 import {
   acceptGroupInvite,
+  blockGroupMember,
   createGroupInvite,
   createGroupMoment,
+  createGroupMomentReply,
   createPrivateGroup,
   deleteGroupMoment,
+  deleteGroupMomentReply,
+  fetchBlockedGroupUsers,
   fetchGroupDetails,
   fetchGroupMembers,
   fetchUserGroups,
   formatCloudError,
   removeGroupAvatar,
   signStoragePaths,
+  unblockGroupUser,
   uploadGroupAvatar,
 } from '../lib/cloudStore';
 import {
   GROUP_CATEGORIES,
+  MAX_GROUP_ATTACHMENT_BYTES,
   categoryLabel,
+  formatBytes,
+  getAttachmentKind,
+  isSupportedGroupAttachment,
+  pad2,
   type EventCategory,
+  type GroupBlockedUserRow,
   type GroupInviteRow,
   type GroupMemberProfile,
   type GroupMomentWithPhotos,
@@ -40,7 +62,25 @@ import {
   type PlanLimitRow,
   type ProfileRow,
 } from '../types/journal';
-import { PhotoSurface } from './PhotoSurface';
+
+type QueuedAttachment = {
+  id: string;
+  file: File;
+  previewUrl: string;
+  kind: 'image' | 'video' | 'pdf';
+};
+
+function formatReplyTime(iso: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
 
 export function GroupsModal({
   userId,
@@ -70,6 +110,12 @@ export function GroupsModal({
   const [momentPhotoUrls, setMomentPhotoUrls] = useState<Record<string, string>>({});
   const [members, setMembers] = useState<GroupMemberProfile[]>([]);
   const [memberAvatarUrls, setMemberAvatarUrls] = useState<Record<string, string>>({});
+  const [blockedUsers, setBlockedUsers] = useState<GroupBlockedUserRow[]>([]);
+  const [knownUserLabels, setKnownUserLabels] = useState<Record<string, string>>({});
+  const [confirmBlockUserId, setConfirmBlockUserId] = useState<string>('');
+  const [blockingUserId, setBlockingUserId] = useState<string>('');
+  const [unblockingUserId, setUnblockingUserId] = useState<string>('');
+
   const [loading, setLoading] = useState(true);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [error, setError] = useState('');
@@ -84,15 +130,22 @@ export function GroupsModal({
   // Group profile photo upload state
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
 
-  // Group Moment composer state
+  // Group Moment composer state (multi-attachment)
   const [momentTitle, setMomentTitle] = useState('');
   const [momentStory, setMomentStory] = useState('');
   const [momentCategory, setMomentCategory] = useState<EventCategory>('personal');
   const [momentDate, setMomentDate] = useState('');
   const [momentLocation, setMomentLocation] = useState('');
-  const [momentPhotoFile, setMomentPhotoFile] = useState<File | null>(null);
-  const [momentPhotoPreview, setMomentPhotoPreview] = useState('');
+  const [momentAttachments, setMomentAttachments] = useState<QueuedAttachment[]>([]);
+  const attachmentsRef = useRef<QueuedAttachment[]>([]);
   const [postingMoment, setPostingMoment] = useState(false);
+
+  // Replies state
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [postingReplyId, setPostingReplyId] = useState<string>('');
+
+  // Lightbox state
+  const [lightboxState, setLightboxState] = useState<{ momentId: string; attachmentIndex: number } | null>(null);
 
   // Invite form state
   const [inviteEmail, setInviteEmail] = useState('');
@@ -110,6 +163,18 @@ export function GroupsModal({
     }
   }, [initialInviteToken]);
 
+  useEffect(() => {
+    attachmentsRef.current = momentAttachments;
+  }, [momentAttachments]);
+
+  useEffect(() => {
+    return () => {
+      attachmentsRef.current.forEach((a) => {
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      });
+    };
+  }, []);
+
   const ownedGroups = useMemo(
     () => groups.filter((g) => g.role === 'owner' || g.owner_id === userId),
     [groups, userId]
@@ -124,11 +189,10 @@ export function GroupsModal({
     [members]
   );
 
-  useEffect(() => {
-    return () => {
-      if (momentPhotoPreview) URL.revokeObjectURL(momentPhotoPreview);
-    };
-  }, [momentPhotoPreview]);
+  const selectedGroup = groups.find((g) => g.id === selectedGroupId) ?? null;
+  const isSelectedExactOwner = Boolean(
+    selectedGroup && (selectedGroup.role === 'owner' || selectedGroup.owner_id === userId)
+  );
 
   const loadGroups = async (preferId?: string) => {
     setLoading(true);
@@ -156,20 +220,22 @@ export function GroupsModal({
     void loadGroups();
   }, [userId]);
 
-  const loadDetails = async (groupId: string) => {
+  const loadDetails = async (groupId: string, ownerFlag: boolean) => {
     if (!groupId) {
       setGroupMoments([]);
       setInvites([]);
       setMomentPhotoUrls({});
       setMembers([]);
       setMemberAvatarUrls({});
+      setBlockedUsers([]);
       return;
     }
     setDetailsLoading(true);
     try {
-      const [detailsRes, membersRes] = await Promise.allSettled([
+      const [detailsRes, membersRes, blockedRes] = await Promise.allSettled([
         fetchGroupDetails(groupId),
         fetchGroupMembers(groupId),
+        ownerFlag ? fetchBlockedGroupUsers(groupId) : Promise.resolve([] as GroupBlockedUserRow[]),
       ]);
 
       if (detailsRes.status === 'fulfilled') {
@@ -183,27 +249,68 @@ export function GroupsModal({
       if (membersRes.status === 'fulfilled') {
         setMembers(membersRes.value.members);
         setMemberAvatarUrls(membersRes.value.avatarUrls);
+        setKnownUserLabels((prev) => {
+          const next = { ...prev };
+          for (const m of membersRes.value.members) {
+            next[m.user_id] = m.display_name || m.email || m.user_id;
+          }
+          return next;
+        });
       } else {
         setMembers([]);
         setMemberAvatarUrls({});
+      }
+
+      if (blockedRes.status === 'fulfilled') {
+        setBlockedUsers(blockedRes.value);
+      } else {
+        setBlockedUsers([]);
       }
     } finally {
       setDetailsLoading(false);
     }
   };
 
-  const selectedGroup = groups.find((g) => g.id === selectedGroupId) ?? null;
-
   useEffect(() => {
     if (selectedGroupId) {
-      void loadDetails(selectedGroupId);
       const grp = groups.find((g) => g.id === selectedGroupId);
+      const ownerFlag = Boolean(grp && (grp.role === 'owner' || grp.owner_id === userId));
+      void loadDetails(selectedGroupId, ownerFlag);
       if (grp) {
         const allowed = GROUP_CATEGORIES.some((c) => c.value === grp.category);
         setMomentCategory(allowed ? grp.category : 'personal');
       }
+      setConfirmBlockUserId('');
+      setLightboxState(null);
     }
   }, [selectedGroupId]);
+
+  // Lightbox keyboard handling (Escape, ArrowLeft, ArrowRight)
+  const lightboxItem = useMemo(
+    () => (lightboxState ? groupMoments.find((item) => item.moment.id === lightboxState.momentId) ?? null : null),
+    [lightboxState, groupMoments]
+  );
+
+  useEffect(() => {
+    if (!lightboxState || !lightboxItem) return;
+    const total = lightboxItem.photos.length;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setLightboxState(null);
+      } else if (event.key === 'ArrowLeft' && total > 1) {
+        setLightboxState((prev) =>
+          prev ? { ...prev, attachmentIndex: (prev.attachmentIndex - 1 + total) % total } : null
+        );
+      } else if (event.key === 'ArrowRight' && total > 1) {
+        setLightboxState((prev) =>
+          prev ? { ...prev, attachmentIndex: (prev.attachmentIndex + 1) % total } : null
+        );
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxState, lightboxItem]);
 
   const handleCreateGroup = async (e: FormEvent) => {
     e.preventDefault();
@@ -294,31 +401,50 @@ export function GroupsModal({
     }
   };
 
-  const handlePickMomentPhoto = (file: File) => {
-    const validType =
-      ['image/jpeg', 'image/png', 'image/webp'].includes(file.type) ||
-      /\.(jpe?g|png|webp)$/i.test(file.name);
-    if (!validType) {
-      setError('Please choose a JPG, PNG, or WebP photograph.');
-      return;
-    }
+  const handlePickMomentFiles = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
     setError('');
-    if (momentPhotoPreview) URL.revokeObjectURL(momentPhotoPreview);
-    setMomentPhotoFile(file);
-    setMomentPhotoPreview(URL.createObjectURL(file));
+    const nextItems: QueuedAttachment[] = [];
+    for (const file of Array.from(fileList)) {
+      if (!isSupportedGroupAttachment(file)) {
+        setError(`"${file.name}" is not a supported image, MP4 video, or PDF file.`);
+        continue;
+      }
+      if (file.size > MAX_GROUP_ATTACHMENT_BYTES) {
+        setError(`"${file.name}" exceeds the 50 MB per-file limit (${formatBytes(file.size)}).`);
+        continue;
+      }
+      const kind = getAttachmentKind(file.type, file.name);
+      const previewUrl = kind === 'pdf' ? '' : URL.createObjectURL(file);
+      nextItems.push({ id: crypto.randomUUID(), file, previewUrl, kind });
+    }
+    if (nextItems.length > 0) {
+      setMomentAttachments((prev) => [...prev, ...nextItems]);
+    }
   };
 
-  const clearMomentPhotoDraft = () => {
-    if (momentPhotoPreview) URL.revokeObjectURL(momentPhotoPreview);
-    setMomentPhotoFile(null);
-    setMomentPhotoPreview('');
+  const removeQueuedAttachment = (id: string) => {
+    setMomentAttachments((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((item) => item.id !== id);
+    });
+  };
+
+  const clearQueuedAttachments = () => {
+    setMomentAttachments((prev) => {
+      prev.forEach((item) => {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      });
+      return [];
+    });
   };
 
   const handlePostGroupMoment = async (e: FormEvent) => {
     e.preventDefault();
     if (!selectedGroup) return;
-    if (!momentTitle.trim() && !momentStory.trim() && !momentPhotoFile) {
-      setError('Add a title, memory, or photograph before posting.');
+    if (!momentTitle.trim() && !momentStory.trim() && momentAttachments.length === 0) {
+      setError('Add a title, memory, or attachment before posting.');
       return;
     }
 
@@ -336,16 +462,15 @@ export function GroupsModal({
           locationName: momentLocation,
           happenedOn: momentDate,
         },
-        momentPhotoFile,
-        momentPhotoFile?.name
+        momentAttachments.map((a) => a.file)
       );
       setMomentTitle('');
       setMomentStory('');
       setMomentDate('');
       setMomentLocation('');
-      clearMomentPhotoDraft();
+      clearQueuedAttachments();
       setNotice(`Posted moment to ${selectedGroup.name}.`);
-      await loadDetails(selectedGroup.id);
+      await loadDetails(selectedGroup.id, isSelectedExactOwner);
       onStorageChanged?.();
     } catch (err) {
       setError(formatCloudError(err, 'upload'));
@@ -360,11 +485,77 @@ export function GroupsModal({
     setNotice('');
     try {
       await deleteGroupMoment(item.moment.id, item.photos);
+      if (lightboxState?.momentId === item.moment.id) {
+        setLightboxState(null);
+      }
       setNotice('Deleted group moment.');
-      await loadDetails(selectedGroup.id);
+      await loadDetails(selectedGroup.id, isSelectedExactOwner);
       onStorageChanged?.();
     } catch (err) {
       setError(formatCloudError(err, 'group'));
+    }
+  };
+
+  const handleSendReply = async (e: FormEvent, momentId: string) => {
+    e.preventDefault();
+    if (!selectedGroup) return;
+    const text = (replyDrafts[momentId] ?? '').trim();
+    if (!text) return;
+
+    setError('');
+    setPostingReplyId(momentId);
+    try {
+      await createGroupMomentReply(userId, momentId, text);
+      setReplyDrafts((prev) => ({ ...prev, [momentId]: '' }));
+      await loadDetails(selectedGroup.id, isSelectedExactOwner);
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setPostingReplyId('');
+    }
+  };
+
+  const handleDeleteReply = async (replyId: string) => {
+    if (!selectedGroup) return;
+    setError('');
+    try {
+      await deleteGroupMomentReply(replyId);
+      await loadDetails(selectedGroup.id, isSelectedExactOwner);
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    }
+  };
+
+  const handleBlockMember = async (targetUserId: string) => {
+    if (!selectedGroup || !isSelectedExactOwner) return;
+    setError('');
+    setNotice('');
+    setBlockingUserId(targetUserId);
+    try {
+      await blockGroupMember(selectedGroup.id, targetUserId);
+      setConfirmBlockUserId('');
+      setNotice('Member blocked and removed from group.');
+      await loadDetails(selectedGroup.id, true);
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setBlockingUserId('');
+    }
+  };
+
+  const handleUnblockUser = async (targetUserId: string) => {
+    if (!selectedGroup || !isSelectedExactOwner) return;
+    setError('');
+    setNotice('');
+    setUnblockingUserId(targetUserId);
+    try {
+      await unblockGroupUser(selectedGroup.id, targetUserId);
+      setNotice('User unblocked.');
+      await loadDetails(selectedGroup.id, true);
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setUnblockingUserId('');
     }
   };
 
@@ -378,7 +569,7 @@ export function GroupsModal({
       const inv = await createGroupInvite(selectedGroupId, userId, inviteEmail);
       setInviteEmail('');
       setNotice(`Invite created for ${inv.invited_email}. Copy and share the invite link below.`);
-      await loadDetails(selectedGroupId);
+      await loadDetails(selectedGroupId, isSelectedExactOwner);
     } catch (err) {
       setError(formatCloudError(err, 'group'));
     } finally {
@@ -417,11 +608,19 @@ export function GroupsModal({
   };
 
   const canCreate = planLimit.can_create_groups && profile.plan !== 'free';
-  const isSelectedOwner = Boolean(
-    selectedGroup && (selectedGroup.role === 'owner' || selectedGroup.owner_id === userId)
-  );
   const selectedGroupAvatarUrl =
     selectedGroup?.avatar_path ? avatarSignedUrls[selectedGroup.avatar_path] ?? '' : '';
+
+  const resolveAuthor = (authorId: string) => {
+    const member = memberById.get(authorId);
+    const label =
+      member?.display_name ||
+      member?.email ||
+      knownUserLabels[authorId] ||
+      (authorId === userId ? profile.display_name || profile.email : 'Group member');
+    const avatarSrc = member?.avatar_url ? memberAvatarUrls[member.avatar_url] ?? '' : '';
+    return { label, avatarSrc };
+  };
 
   return (
     <motion.div
@@ -657,7 +856,7 @@ export function GroupsModal({
                       <div>
                         <h3>{selectedGroup.name}</h3>
                         {selectedGroup.description && <p>{selectedGroup.description}</p>}
-                        {isSelectedOwner && (
+                        {isSelectedExactOwner && (
                           <div className="group-avatar-actions">
                             <label className="upload-button">
                               <Camera size={12} />{' '}
@@ -737,25 +936,53 @@ export function GroupsModal({
                       value={momentStory}
                       onChange={(e) => setMomentStory(e.target.value)}
                     />
-                    {momentPhotoPreview && (
-                      <div className="group-moment-preview">
-                        <img src={momentPhotoPreview} alt="Moment preview" />
-                        <button type="button" className="remove-photo" onClick={clearMomentPhotoDraft}>
-                          <Trash2 size={12} /> Remove photo
-                        </button>
+                    {momentAttachments.length > 0 && (
+                      <div className="group-queued-grid">
+                        {momentAttachments.map((att) => (
+                          <div className="group-queued-item" key={att.id}>
+                            {att.kind === 'image' && <img src={att.previewUrl} alt={att.file.name} />}
+                            {att.kind === 'video' && (
+                              <div className="group-queued-badge">
+                                <Film size={18} />
+                                <span>MP4</span>
+                              </div>
+                            )}
+                            {att.kind === 'pdf' && (
+                              <div className="group-queued-badge">
+                                <FileText size={18} />
+                                <span>PDF</span>
+                              </div>
+                            )}
+                            <div className="group-queued-meta">
+                              <strong title={att.file.name}>{att.file.name}</strong>
+                              <span>{formatBytes(att.file.size)}</span>
+                            </div>
+                            <button
+                              type="button"
+                              className="group-queued-remove"
+                              aria-label={`Remove ${att.file.name}`}
+                              onClick={() => removeQueuedAttachment(att.id)}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        ))}
                       </div>
                     )}
                     <div className="group-moment-actions">
                       <label className="upload-button">
-                        <Upload size={13} /> {momentPhotoFile ? 'Change photograph' : 'Attach photograph'}
+                        <Upload size={13} />{' '}
+                        {momentAttachments.length > 0
+                          ? `Add more files (${momentAttachments.length} selected)`
+                          : 'Attach photos, MP4, or PDF (max 50 MB each)'}
                         <input
                           type="file"
-                          accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                          multiple
+                          accept="image/*,video/mp4,application/pdf"
                           onChange={(e) => {
                             const input = e.currentTarget;
-                            const file = input.files?.[0];
+                            handlePickMomentFiles(input.files);
                             input.value = '';
-                            if (file) handlePickMomentPhoto(file);
                           }}
                         />
                       </label>
@@ -777,6 +1004,8 @@ export function GroupsModal({
                       {members.map((m) => {
                         const avatarSrc = m.avatar_url ? memberAvatarUrls[m.avatar_url] ?? '' : '';
                         const nameLabel = m.display_name || m.email || 'Member';
+                        const canBlock = isSelectedExactOwner && m.role !== 'owner' && m.user_id !== userId;
+                        const confirming = confirmBlockUserId === m.user_id;
                         return (
                           <div className="group-member-chip" key={m.user_id}>
                             <div className="group-member-avatar">
@@ -787,9 +1016,71 @@ export function GroupsModal({
                               {m.display_name && m.email && <span>{m.email}</span>}
                             </div>
                             <em className={`group-member-role role-${m.role}`}>{m.role.toUpperCase()}</em>
+                            {canBlock &&
+                              (confirming ? (
+                                <div className="group-block-confirm">
+                                  <button
+                                    type="button"
+                                    className="remove-photo block-danger-btn"
+                                    disabled={blockingUserId === m.user_id}
+                                    onClick={() => void handleBlockMember(m.user_id)}
+                                  >
+                                    {blockingUserId === m.user_id ? 'Blocking...' : 'Confirm block'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="remove-photo"
+                                    onClick={() => setConfirmBlockUserId('')}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="remove-photo"
+                                  onClick={() => setConfirmBlockUserId(m.user_id)}
+                                  title={`Block ${nameLabel}`}
+                                >
+                                  <Ban size={11} /> Block
+                                </button>
+                              ))}
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+
+                  {isSelectedExactOwner && (
+                    <div className="group-blocked-section">
+                      <div className="groups-section-title" style={{ marginTop: 14 }}>
+                        Blocked users ({blockedUsers.length})
+                      </div>
+                      {blockedUsers.length === 0 ? (
+                        <p className="groups-muted">No blocked users in this group.</p>
+                      ) : (
+                        <div className="group-blocked-list">
+                          {blockedUsers.map((b) => {
+                            const label = knownUserLabels[b.user_id] || `User ${b.user_id.slice(0, 8)}...`;
+                            return (
+                              <div className="group-blocked-row" key={b.user_id}>
+                                <span>
+                                  <Ban size={12} /> {label}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="share-chip"
+                                  disabled={unblockingUserId === b.user_id}
+                                  onClick={() => void handleUnblockUser(b.user_id)}
+                                >
+                                  <ShieldCheck size={12} />{' '}
+                                  {unblockingUserId === b.user_id ? 'Unblocking...' : 'Unblock'}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -803,37 +1094,33 @@ export function GroupsModal({
                   ) : (
                     <div className="group-shared-feed">
                       {groupMoments.map((item) => {
-                        const { moment, photos } = item;
-                        const url = photos[0]?.storage_path ? momentPhotoUrls[photos[0].storage_path] ?? '' : '';
-                        const canDelete = isSelectedOwner || moment.author_id === userId;
-                        const author = memberById.get(moment.author_id);
-                        const authorLabel =
-                          author?.display_name ||
-                          author?.email ||
-                          (moment.author_id === userId ? profile.display_name || profile.email : 'Group member');
-                        const authorAvatarSrc =
-                          author?.avatar_url ? memberAvatarUrls[author.avatar_url] ?? '' : '';
+                        const { moment, photos, replies } = item;
+                        const canDelete = isSelectedExactOwner || moment.author_id === userId;
+                        const { label: authorLabel, avatarSrc: authorAvatarSrc } = resolveAuthor(moment.author_id);
+
                         return (
-                          <article className="group-shared-card" key={moment.id}>
-                            <PhotoSurface
-                              key={url || moment.id}
-                              src={url}
-                              alt={moment.title}
-                              className="group-shared-thumb"
-                            />
-                            <div className="group-shared-body">
-                              <div className="group-shared-top">
-                                <div className="group-shared-meta">
-                                  {categoryLabel(moment.category)}
-                                  {moment.happened_on ? ` · ${moment.happened_on}` : ''}
-                                  {moment.location_name ? (
-                                    <>
-                                      {' · '}
-                                      <MapPin size={10} style={{ display: 'inline', verticalAlign: 'middle' }} />{' '}
-                                      {moment.location_name}
-                                    </>
-                                  ) : null}
-                                </div>
+                          <article className="group-moment-card" key={moment.id}>
+                            <div className="group-shared-top">
+                              <div className="group-shared-meta">
+                                {categoryLabel(moment.category)}
+                                {moment.happened_on ? ` · ${moment.happened_on}` : ''}
+                                {moment.location_name ? (
+                                  <>
+                                    {' · '}
+                                    <MapPin size={10} style={{ display: 'inline', verticalAlign: 'middle' }} />{' '}
+                                    {moment.location_name}
+                                  </>
+                                ) : null}
+                              </div>
+                              <div className="group-card-actions">
+                                <button
+                                  type="button"
+                                  className="remove-photo"
+                                  aria-label={`Open full details for ${moment.title}`}
+                                  onClick={() => setLightboxState({ momentId: moment.id, attachmentIndex: 0 })}
+                                >
+                                  <Maximize2 size={12} /> View
+                                </button>
                                 {canDelete && (
                                   <button
                                     type="button"
@@ -845,14 +1132,156 @@ export function GroupsModal({
                                   </button>
                                 )}
                               </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              className="group-moment-title-btn"
+                              onClick={() => setLightboxState({ momentId: moment.id, attachmentIndex: 0 })}
+                            >
                               <h4>{moment.title}</h4>
-                              <div className="group-moment-author">
-                                <span className="group-author-avatar">
-                                  {authorAvatarSrc ? <img src={authorAvatarSrc} alt="" /> : <UserIcon size={10} />}
-                                </span>
-                                <span>Shared by {authorLabel}</span>
+                            </button>
+
+                            <div className="group-moment-author">
+                              <span className="group-author-avatar">
+                                {authorAvatarSrc ? <img src={authorAvatarSrc} alt="" /> : <UserIcon size={10} />}
+                              </span>
+                              <span>Shared by {authorLabel}</span>
+                            </div>
+
+                            {moment.story && (
+                              <p
+                                className="group-moment-story"
+                                onClick={() => setLightboxState({ momentId: moment.id, attachmentIndex: 0 })}
+                              >
+                                {moment.story}
+                              </p>
+                            )}
+
+                            {photos.length > 0 && (
+                              <div className="group-attachments-grid">
+                                {photos.map((att, idx) => {
+                                  const url = momentPhotoUrls[att.storage_path] ?? '';
+                                  const kind = getAttachmentKind(att.mime_type, att.storage_path);
+                                  if (!url) return null;
+
+                                  if (kind === 'video') {
+                                    return (
+                                      <div className="group-attachment-tile group-attachment-video-wrap" key={att.id}>
+                                        <video src={url} controls playsInline className="group-attachment-video" />
+                                        <button
+                                          type="button"
+                                          className="group-attachment-expand"
+                                          onClick={() =>
+                                            setLightboxState({ momentId: moment.id, attachmentIndex: idx })
+                                          }
+                                        >
+                                          <Maximize2 size={11} /> Expand video
+                                        </button>
+                                      </div>
+                                    );
+                                  }
+
+                                  if (kind === 'pdf') {
+                                    return (
+                                      <div className="group-attachment-tile group-attachment-pdf-wrap" key={att.id}>
+                                        <div className="group-pdf-info">
+                                          <FileText size={16} />
+                                          <span>{att.caption || `Document ${idx + 1}.pdf`}</span>
+                                        </div>
+                                        <div className="group-pdf-actions">
+                                          <button
+                                            type="button"
+                                            className="share-chip"
+                                            onClick={() =>
+                                              setLightboxState({ momentId: moment.id, attachmentIndex: idx })
+                                            }
+                                          >
+                                            <Maximize2 size={11} /> Preview
+                                          </button>
+                                          <a
+                                            className="share-chip"
+                                            href={url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            download={att.caption || 'document.pdf'}
+                                          >
+                                            <Download size={11} /> PDF
+                                          </a>
+                                        </div>
+                                      </div>
+                                    );
+                                  }
+
+                                  return (
+                                    <button
+                                      type="button"
+                                      key={att.id}
+                                      className="group-attachment-tile group-attachment-img-btn"
+                                      onClick={() => setLightboxState({ momentId: moment.id, attachmentIndex: idx })}
+                                      aria-label={`Enlarge photo ${idx + 1} of ${moment.title}`}
+                                    >
+                                      <img src={url} alt={att.caption || moment.title} loading="lazy" />
+                                      <span className="group-attachment-zoom">
+                                        <Maximize2 size={12} />
+                                      </span>
+                                    </button>
+                                  );
+                                })}
                               </div>
-                              {moment.story && <p>{moment.story}</p>}
+                            )}
+
+                            <div className="group-replies-block">
+                              <div className="group-replies-heading">
+                                <MessageSquare size={11} /> Replies ({replies.length})
+                              </div>
+                              {replies.length > 0 && (
+                                <div className="group-replies-list">
+                                  {replies.map((rep) => {
+                                    const { label: repAuthor } = resolveAuthor(rep.author_id);
+                                    const canDeleteReply = isSelectedExactOwner || rep.author_id === userId;
+                                    return (
+                                      <div className="group-reply-item" key={rep.id}>
+                                        <div className="group-reply-meta">
+                                          <strong>{repAuthor}</strong>
+                                          <span>{formatReplyTime(rep.created_at)}</span>
+                                          {canDeleteReply && (
+                                            <button
+                                              type="button"
+                                              className="group-reply-del"
+                                              aria-label="Delete reply"
+                                              onClick={() => void handleDeleteReply(rep.id)}
+                                            >
+                                              <Trash2 size={11} />
+                                            </button>
+                                          )}
+                                        </div>
+                                        <p>{rep.body}</p>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                              <form
+                                className="group-reply-form"
+                                onSubmit={(e) => void handleSendReply(e, moment.id)}
+                              >
+                                <input
+                                  type="text"
+                                  placeholder="Write a reply..."
+                                  value={replyDrafts[moment.id] ?? ''}
+                                  onChange={(e) =>
+                                    setReplyDrafts((prev) => ({ ...prev, [moment.id]: e.target.value }))
+                                  }
+                                />
+                                <button
+                                  type="submit"
+                                  className="share-chip"
+                                  disabled={postingReplyId === moment.id || !(replyDrafts[moment.id] ?? '').trim()}
+                                >
+                                  <Send size={11} /> {postingReplyId === moment.id ? '...' : 'Reply'}
+                                </button>
+                              </form>
                             </div>
                           </article>
                         );
@@ -946,6 +1375,103 @@ export function GroupsModal({
           </div>
         )}
       </motion.div>
+
+      {lightboxState && lightboxItem && (
+        <div
+          className="group-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxItem.moment.title}
+          onClick={(e) => {
+            e.stopPropagation();
+            setLightboxState(null);
+          }}
+        >
+          <div className="group-lightbox" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="lightbox-close"
+              aria-label="Close moment viewer"
+              onClick={() => setLightboxState(null)}
+            >
+              <X size={18} />
+            </button>
+
+            {lightboxItem.photos.length > 0 && (() => {
+              const total = lightboxItem.photos.length;
+              const safeIdx = Math.min(lightboxState.attachmentIndex, total - 1);
+              const att = lightboxItem.photos[safeIdx];
+              const url = momentPhotoUrls[att.storage_path] ?? '';
+              const kind = getAttachmentKind(att.mime_type, att.storage_path);
+              return (
+                <div className="group-lightbox-media">
+                  {kind === 'video' ? (
+                    <video key={url} src={url} controls playsInline className="group-lightbox-video" />
+                  ) : kind === 'pdf' ? (
+                    <div className="group-lightbox-pdf-wrap">
+                      <iframe src={url} title={att.caption || lightboxItem.moment.title} />
+                      <a
+                        className="button button-light"
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        download={att.caption || 'document.pdf'}
+                      >
+                        <ExternalLink size={14} /> Open / Download PDF
+                      </a>
+                    </div>
+                  ) : (
+                    <img key={url} src={url} alt={att.caption || lightboxItem.moment.title} />
+                  )}
+
+                  {total > 1 && (
+                    <div className="group-lightbox-nav">
+                      <button
+                        type="button"
+                        aria-label="Previous attachment"
+                        onClick={() =>
+                          setLightboxState((prev) =>
+                            prev ? { ...prev, attachmentIndex: (safeIdx - 1 + total) % total } : null
+                          )
+                        }
+                      >
+                        <ArrowLeft size={16} />
+                      </button>
+                      <span>
+                        {pad2(safeIdx + 1)} / {pad2(total)}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="Next attachment"
+                        onClick={() =>
+                          setLightboxState((prev) =>
+                            prev ? { ...prev, attachmentIndex: (safeIdx + 1) % total } : null
+                          )
+                        }
+                      >
+                        <ArrowRight size={16} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="group-lightbox-details">
+              <div className="group-shared-meta">
+                {categoryLabel(lightboxItem.moment.category)}
+                {lightboxItem.moment.happened_on ? ` · ${lightboxItem.moment.happened_on}` : ''}
+                {lightboxItem.moment.location_name ? ` · ${lightboxItem.moment.location_name}` : ''}
+              </div>
+              <h3>{lightboxItem.moment.title}</h3>
+              <div className="group-moment-author">
+                <span>Shared by {resolveAuthor(lightboxItem.moment.author_id).label}</span>
+              </div>
+              {lightboxItem.moment.story && <p className="group-lightbox-story">{lightboxItem.moment.story}</p>}
+            </div>
+          </div>
+        </div>
+      )}
     </motion.div>
   );
 }

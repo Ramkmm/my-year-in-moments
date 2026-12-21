@@ -187,9 +187,26 @@ export interface GroupMomentPhotoRow {
   created_at: string;
 }
 
+export interface GroupMomentReplyRow {
+  id: string;
+  moment_id: string;
+  author_id: string;
+  body: string;
+  created_at: string;
+}
+
+export interface GroupBlockedUserRow {
+  id?: string;
+  group_id: string;
+  user_id: string;
+  blocked_by?: string;
+  created_at?: string;
+}
+
 export type GroupMomentWithPhotos = {
   moment: GroupMomentRow;
   photos: GroupMomentPhotoRow[];
+  replies: GroupMomentReplyRow[];
 };
 
 export type Stat = { value: string; label: string; icon: string };
@@ -245,6 +262,22 @@ export type GroupMemberProfile = {
   avatar_url: string | null;
   joined_at?: string;
 };
+
+export const MAX_GROUP_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+
+export function getAttachmentKind(mimeType: string, pathOrName = ''): 'image' | 'video' | 'pdf' {
+  const lowerMime = mimeType.toLowerCase();
+  const lowerPath = pathOrName.toLowerCase();
+  if (lowerMime.startsWith('video/') || lowerPath.endsWith('.mp4')) return 'video';
+  if (lowerMime === 'application/pdf' || lowerPath.endsWith('.pdf')) return 'pdf';
+  return 'image';
+}
+
+export function isSupportedGroupAttachment(file: File): boolean {
+  const mime = file.type.toLowerCase();
+  if (mime.startsWith('image/') || mime === 'video/mp4' || mime === 'application/pdf') return true;
+  return /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp|svg|mp4|pdf)$/i.test(file.name);
+}
 
 export function pad2(n: number): string {
   return String(Math.max(0, n)).padStart(2, '0');

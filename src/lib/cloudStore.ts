@@ -1,4 +1,5 @@
 import {
+  MAX_GROUP_ATTACHMENT_BYTES,
   categoryLabel,
   formatBytes,
   generateShareSlug,
@@ -7,10 +8,12 @@ import {
   type ChapterRow,
   type CloudYearbookBundle,
   type EventCategory,
+  type GroupBlockedUserRow,
   type GroupInviteRow,
   type GroupMemberProfile,
   type GroupMemberRow,
   type GroupMomentPhotoRow,
+  type GroupMomentReplyRow,
   type GroupMomentRow,
   type GroupMomentWithPhotos,
   type GroupRole,
@@ -104,11 +107,26 @@ export function formatCloudError(err: unknown, context: 'upload' | 'group' | 'ge
 }
 
 function extensionForMime(mime: string, fallbackName?: string): string {
-  if (mime === 'image/png') return 'png';
-  if (mime === 'image/webp') return 'webp';
-  if (mime === 'image/jpeg' || mime === 'image/jpg') return 'jpg';
+  const lower = mime.toLowerCase();
+  if (lower === 'image/png') return 'png';
+  if (lower === 'image/webp') return 'webp';
+  if (lower === 'image/gif') return 'gif';
+  if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg';
+  if (lower === 'video/mp4') return 'mp4';
+  if (lower === 'application/pdf') return 'pdf';
   const match = fallbackName ? /\.([a-zA-Z0-9]+)$/.exec(fallbackName) : null;
   return match ? match[1].toLowerCase() : 'jpg';
+}
+
+function inferMimeType(file: File): string {
+  if (file.type) return file.type;
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  return 'image/jpeg';
 }
 
 export async function signStoragePaths(paths: string[]): Promise<Record<string, string>> {
@@ -931,6 +949,16 @@ function normalizeGroupMomentPhotoRow(raw: Record<string, unknown>): GroupMoment
   };
 }
 
+function normalizeGroupMomentReplyRow(raw: Record<string, unknown>): GroupMomentReplyRow {
+  return {
+    id: String(raw.id ?? ''),
+    moment_id: String(raw.moment_id ?? raw.group_moment_id ?? ''),
+    author_id: String(raw.author_id ?? raw.user_id ?? raw.created_by ?? ''),
+    body: String(raw.body ?? raw.content ?? raw.reply ?? raw.text ?? ''),
+    created_at: String(raw.created_at ?? ''),
+  };
+}
+
 export async function fetchGroupDetails(groupId: string): Promise<{
   moments: GroupMomentWithPhotos[];
   invites: GroupInviteRow[];
@@ -949,6 +977,7 @@ export async function fetchGroupDetails(groupId: string): Promise<{
   const groupMoments = rawMoments.map(normalizeGroupMomentRow);
 
   let photos: GroupMomentPhotoRow[] = [];
+  let replies: GroupMomentReplyRow[] = [];
   let signedUrls: Record<string, string> = {};
 
   if (groupMoments.length > 0) {
@@ -973,12 +1002,34 @@ export async function fetchGroupDetails(groupId: string): Promise<{
       photos = ((phData ?? []) as Record<string, unknown>[]).map(normalizeGroupMomentPhotoRow);
     }
 
+    const { data: repData, error: repErr } = await supabase
+      .from('group_moment_replies')
+      .select('*')
+      .in('moment_id', momentIds)
+      .order('created_at', { ascending: true });
+
+    if (repErr && isMissingColumnError(repErr)) {
+      const retryRep = await supabase
+        .from('group_moment_replies')
+        .select('*')
+        .in('group_moment_id', momentIds)
+        .order('created_at', { ascending: true });
+      if (!retryRep.error) {
+        replies = ((retryRep.data ?? []) as Record<string, unknown>[]).map(normalizeGroupMomentReplyRow);
+      }
+    } else if (!repErr) {
+      replies = ((repData ?? []) as Record<string, unknown>[]).map(normalizeGroupMomentReplyRow);
+    }
+
     signedUrls = await signStoragePaths(photos.map((p) => p.storage_path));
   }
 
   const moments: GroupMomentWithPhotos[] = groupMoments.map((moment) => ({
     moment,
-    photos: photos.filter((p) => p.moment_id === moment.id),
+    photos: photos
+      .filter((p) => p.moment_id === moment.id)
+      .sort((a, b) => a.sort_order - b.sort_order),
+    replies: replies.filter((r) => r.moment_id === moment.id),
   }));
 
   const { data: invData, error: invErr } = await supabase
@@ -1049,9 +1100,14 @@ export async function createGroupMoment(
     locationName: string;
     happenedOn: string;
   },
-  photoFile?: Blob | null,
-  originalFileName?: string
+  files: File[] = []
 ): Promise<GroupMomentWithPhotos> {
+  for (const f of files) {
+    if (f.size > MAX_GROUP_ATTACHMENT_BYTES) {
+      throw new Error(`"${f.name}" exceeds the 50 MB per-file limit (${formatBytes(f.size)}).`);
+    }
+  }
+
   const supabase = requireSupabase();
   const basePayload = {
     group_id: groupId,
@@ -1095,96 +1151,111 @@ export async function createGroupMoment(
 
   const moment = normalizeGroupMomentRow(createdMomentRaw);
   const photos: GroupMomentPhotoRow[] = [];
+  const uploadedPaths: string[] = [];
+  const insertedPhotoIds: string[] = [];
 
-  if (photoFile) {
-    const buffer = await photoFile.arrayBuffer();
-    const mimeType = photoFile.type || 'image/jpeg';
-    const blob = new Blob([buffer], { type: mimeType });
-    const ext = extensionForMime(mimeType, originalFileName);
-    const uniqueName = `${crypto.randomUUID()}.${ext}`;
-    const storagePath = `groups/${groupId}/moments/${moment.id}/${uniqueName}`;
+  try {
+    for (let idx = 0; idx < files.length; idx++) {
+      const file = files[idx];
+      const buffer = await file.arrayBuffer();
+      const mimeType = inferMimeType(file);
+      const blob = new Blob([buffer], { type: mimeType });
+      const ext = extensionForMime(mimeType, file.name);
+      const uniqueName = `${crypto.randomUUID()}.${ext}`;
+      const storagePath = `groups/${groupId}/moments/${moment.id}/${uniqueName}`;
 
-    const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
-      contentType: mimeType,
-      upsert: false,
-    });
+      const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
+        contentType: mimeType,
+        upsert: false,
+      });
 
-    if (uploadErr) {
-      await supabase.from('group_moments').delete().eq('id', moment.id);
-      throw new Error(formatCloudError(uploadErr, 'upload'));
-    }
-
-    const photoPayloads: Record<string, unknown>[] = [
-      {
-        moment_id: moment.id,
-        group_id: groupId,
-        owner_id: userId,
-        storage_path: storagePath,
-        mime_type: mimeType,
-        size_bytes: blob.size,
-        caption: null,
-        sort_order: 0,
-      },
-      {
-        moment_id: moment.id,
-        owner_id: userId,
-        storage_path: storagePath,
-        mime_type: mimeType,
-        size_bytes: blob.size,
-        caption: null,
-        sort_order: 0,
-      },
-      {
-        moment_id: moment.id,
-        uploaded_by: userId,
-        storage_path: storagePath,
-        mime_type: mimeType,
-        size_bytes: blob.size,
-        caption: null,
-        sort_order: 0,
-      },
-      {
-        moment_id: moment.id,
-        storage_path: storagePath,
-        mime_type: mimeType,
-        size_bytes: blob.size,
-        sort_order: 0,
-      },
-    ];
-
-    let createdPhotoRaw: Record<string, unknown> | null = null;
-    let lastPhotoErr: unknown = null;
-
-    for (const payload of photoPayloads) {
-      const res = await supabase
-        .from('group_moment_photos')
-        .insert(payload)
-        .select('*')
-        .single<Record<string, unknown>>();
-      if (!res.error && res.data) {
-        createdPhotoRaw = res.data;
-        break;
+      if (uploadErr) {
+        throw new Error(formatCloudError(uploadErr, 'upload'));
       }
-      lastPhotoErr = res.error;
-      if (!isMissingColumnError(res.error)) {
-        break;
+      uploadedPaths.push(storagePath);
+
+      const photoPayloads: Record<string, unknown>[] = [
+        {
+          moment_id: moment.id,
+          group_id: groupId,
+          owner_id: userId,
+          storage_path: storagePath,
+          mime_type: mimeType,
+          size_bytes: blob.size,
+          caption: file.name || null,
+          sort_order: idx,
+        },
+        {
+          moment_id: moment.id,
+          owner_id: userId,
+          storage_path: storagePath,
+          mime_type: mimeType,
+          size_bytes: blob.size,
+          caption: file.name || null,
+          sort_order: idx,
+        },
+        {
+          moment_id: moment.id,
+          uploaded_by: userId,
+          storage_path: storagePath,
+          mime_type: mimeType,
+          size_bytes: blob.size,
+          caption: file.name || null,
+          sort_order: idx,
+        },
+        {
+          moment_id: moment.id,
+          storage_path: storagePath,
+          mime_type: mimeType,
+          size_bytes: blob.size,
+          sort_order: idx,
+        },
+      ];
+
+      let createdPhotoRaw: Record<string, unknown> | null = null;
+      let lastPhotoErr: unknown = null;
+
+      for (const payload of photoPayloads) {
+        const res = await supabase
+          .from('group_moment_photos')
+          .insert(payload)
+          .select('*')
+          .single<Record<string, unknown>>();
+        if (!res.error && res.data) {
+          createdPhotoRaw = res.data;
+          break;
+        }
+        lastPhotoErr = res.error;
+        if (!isMissingColumnError(res.error)) {
+          break;
+        }
       }
-    }
 
-    if (!createdPhotoRaw) {
-      await supabase.storage.from(BUCKET).remove([storagePath]).catch(() => {});
-      await supabase.from('group_moments').delete().eq('id', moment.id);
-      throw new Error(formatCloudError(lastPhotoErr, 'upload'));
-    }
+      if (!createdPhotoRaw) {
+        throw new Error(formatCloudError(lastPhotoErr, 'upload'));
+      }
 
-    photos.push(normalizeGroupMomentPhotoRow(createdPhotoRaw));
+      const photoRow = normalizeGroupMomentPhotoRow(createdPhotoRaw);
+      insertedPhotoIds.push(photoRow.id);
+      photos.push(photoRow);
+    }
+  } catch (err) {
+    if (insertedPhotoIds.length > 0) {
+      await supabase.from('group_moment_photos').delete().in('id', insertedPhotoIds);
+    }
+    if (uploadedPaths.length > 0) {
+      await supabase.storage.from(BUCKET).remove(uploadedPaths).catch(() => {});
+    }
+    await supabase.from('group_moments').delete().eq('id', moment.id);
+    throw err;
   }
 
-  return { moment, photos };
+  return { moment, photos, replies: [] };
 }
 
 export async function deleteGroupMoment(momentId: string, photos: GroupMomentPhotoRow[]): Promise<void> {
   const supabase = requireSupabase();
+  await supabase.from('group_moment_replies').delete().eq('moment_id', momentId);
   for (const photo of photos) {
     const { error: phErr } = await supabase.from('group_moment_photos').delete().eq('id', photo.id);
     if (phErr) throw new Error(formatCloudError(phErr, 'group'));
@@ -1192,6 +1263,87 @@ export async function deleteGroupMoment(momentId: string, photos: GroupMomentPho
   }
 
   const { error } = await supabase.from('group_moments').delete().eq('id', momentId);
+  if (error) throw new Error(formatCloudError(error, 'group'));
+}
+
+export async function createGroupMomentReply(
+  userId: string,
+  momentId: string,
+  body: string
+): Promise<GroupMomentReplyRow> {
+  const trimmed = body.trim();
+  if (!trimmed) {
+    throw new Error('Write a reply before sending.');
+  }
+  const supabase = requireSupabase();
+  const candidates: Record<string, unknown>[] = [
+    { moment_id: momentId, author_id: userId, body: trimmed },
+    { moment_id: momentId, user_id: userId, body: trimmed },
+    { moment_id: momentId, author_id: userId, content: trimmed },
+    { moment_id: momentId, body: trimmed },
+  ];
+
+  let lastErr: unknown = null;
+  for (const payload of candidates) {
+    const res = await supabase
+      .from('group_moment_replies')
+      .insert(payload)
+      .select('*')
+      .single<Record<string, unknown>>();
+    if (!res.error && res.data) {
+      return normalizeGroupMomentReplyRow(res.data);
+    }
+    lastErr = res.error;
+    if (!isMissingColumnError(res.error)) {
+      throw new Error(formatCloudError(res.error, 'group'));
+    }
+  }
+
+  throw new Error(formatCloudError(lastErr, 'group'));
+}
+
+export async function deleteGroupMomentReply(replyId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.from('group_moment_replies').delete().eq('id', replyId);
+  if (error) throw new Error(formatCloudError(error, 'group'));
+}
+
+export async function blockGroupMember(groupId: string, targetUserId: string): Promise<void> {
+  const supabase = requireSupabase();
+  try {
+    const { error } = await supabase.rpc('block_group_member', {
+      p_group_id: groupId,
+      p_target_user_id: targetUserId,
+    });
+    if (error) throw new Error(formatCloudError(error, 'group'));
+  } catch (err) {
+    throw new Error(formatCloudError(err, 'group'));
+  }
+}
+
+export async function fetchBlockedGroupUsers(groupId: string): Promise<GroupBlockedUserRow[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from('group_blocked_users')
+    .select('*')
+    .eq('group_id', groupId);
+  if (error) throw new Error(formatCloudError(error, 'group'));
+  return ((data ?? []) as Record<string, unknown>[]).map((raw) => ({
+    id: typeof raw.id === 'string' ? raw.id : undefined,
+    group_id: String(raw.group_id ?? groupId),
+    user_id: String(raw.user_id ?? ''),
+    blocked_by: typeof raw.blocked_by === 'string' ? raw.blocked_by : undefined,
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : undefined,
+  }));
+}
+
+export async function unblockGroupUser(groupId: string, targetUserId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase
+    .from('group_blocked_users')
+    .delete()
+    .eq('group_id', groupId)
+    .eq('user_id', targetUserId);
   if (error) throw new Error(formatCloudError(error, 'group'));
 }
 
