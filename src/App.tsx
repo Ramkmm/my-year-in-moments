@@ -55,6 +55,7 @@ import {
   fetchUserGroups,
   fetchUserYearbooks,
   formatCloudError,
+  getLocalTodayIsoDate,
   importLocalStoryToCloud,
   saveCloudYearbook,
   signAvatarUrl,
@@ -96,6 +97,49 @@ import {
 } from './types/journal';
 
 const iconMap: Record<string, typeof Sparkles> = { '✳': Sparkles, '⌁': Compass, '♡': Heart, '✧': Star };
+
+const CELEBRATIONS_SEEN_PREFIX = 'my_year_celebrations_seen';
+
+function getCelebrationSeenItemKey(occ: GroupOccasionToday): string {
+  return `${occ.group_id}:${occ.user_id}:${occ.occasion_type}:${occ.occasion_label}`;
+}
+
+function getCelebrationsSeenStorageKey(userId: string, dateStr: string): string {
+  return `${CELEBRATIONS_SEEN_PREFIX}:${userId}:${dateStr}`;
+}
+
+function readSeenCelebrationsForDate(userId: string, dateStr: string): Record<string, boolean> {
+  if (!userId || !dateStr) return {};
+  try {
+    const raw = window.localStorage.getItem(getCelebrationsSeenStorageKey(userId, dateStr));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return {};
+    const map: Record<string, boolean> = {};
+    for (const item of parsed) {
+      if (typeof item === 'string' && item) {
+        map[item] = true;
+      }
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+function writeSeenCelebrationsForDate(
+  userId: string,
+  dateStr: string,
+  map: Record<string, boolean>
+): void {
+  if (!userId || !dateStr) return;
+  try {
+    const keys = Object.keys(map).filter((k) => map[k]);
+    window.localStorage.setItem(getCelebrationsSeenStorageKey(userId, dateStr), JSON.stringify(keys));
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
 
 function chapterCountWord(count: number): string {
   const words = ['Zero', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten'];
@@ -254,6 +298,11 @@ function MainApp({
   const [groupsOpen, setGroupsOpen] = useState<boolean>(false);
   const [unreadGroupIds, setUnreadGroupIds] = useState<Record<string, boolean>>({});
   const [occasionsToday, setOccasionsToday] = useState<GroupOccasionToday[]>([]);
+  const [seenCelebrationsState, setSeenCelebrationsState] = useState<{
+    userId: string;
+    date: string;
+    keys: Record<string, boolean>;
+  }>({ userId: '', date: '', keys: {} });
   const [lastGroupActivity, setLastGroupActivity] = useState<{ groupId: string; ts: number } | null>(null);
   const groupsOpenRef = useRef<boolean>(false);
   const activeViewedGroupIdRef = useRef<string>('');
@@ -411,6 +460,7 @@ function MainApp({
         setGroupsOpen(false);
         setUnreadGroupIds({});
         setOccasionsToday([]);
+        setSeenCelebrationsState({ userId: '', date: '', keys: {} });
         setLastGroupActivity(null);
         activeViewedGroupIdRef.current = '';
         userGroupIdsRef.current.clear();
@@ -706,6 +756,54 @@ function MainApp({
     }
   }, [authReady, authUser, profile, activePlanLimit, initialInviteToken]);
 
+  useEffect(() => {
+    if (!authUser?.id) {
+      setSeenCelebrationsState({ userId: '', date: '', keys: {} });
+      return;
+    }
+    const today = getLocalTodayIsoDate();
+    setSeenCelebrationsState({
+      userId: authUser.id,
+      date: today,
+      keys: readSeenCelebrationsForDate(authUser.id, today),
+    });
+  }, [authUser?.id]);
+
+  const markGroupCelebrationsSeen = (groupId: string) => {
+    if (!authUser?.id || !groupId) return;
+    const matchingKeys = occasionsToday
+      .filter((occ) => occ.group_id === groupId)
+      .map(getCelebrationSeenItemKey);
+    if (matchingKeys.length === 0) return;
+
+    const today = getLocalTodayIsoDate();
+    setSeenCelebrationsState((prev) => {
+      const baseKeys =
+        prev.userId === authUser.id && prev.date === today
+          ? prev.keys
+          : readSeenCelebrationsForDate(authUser.id, today);
+      let changed = false;
+      const nextKeys = { ...baseKeys };
+      for (const k of matchingKeys) {
+        if (!nextKeys[k]) {
+          nextKeys[k] = true;
+          changed = true;
+        }
+      }
+      if (!changed && prev.userId === authUser.id && prev.date === today) {
+        return prev;
+      }
+      writeSeenCelebrationsForDate(authUser.id, today, nextKeys);
+      return { userId: authUser.id, date: today, keys: nextKeys };
+    });
+  };
+
+  useEffect(() => {
+    if (groupsOpen && activeViewedGroupIdRef.current && occasionsToday.length > 0) {
+      markGroupCelebrationsSeen(activeViewedGroupIdRef.current);
+    }
+  }, [groupsOpen, occasionsToday]);
+
   const refreshOccasions = async () => {
     if (!supabase || !authUser || !profile) {
       setOccasionsToday([]);
@@ -823,8 +921,21 @@ function MainApp({
     profile?.other_occasions,
   ]);
 
+  const currentToday = getLocalTodayIsoDate();
+  const seenCelebrationKeys =
+    authUser?.id &&
+    seenCelebrationsState.userId === authUser.id &&
+    seenCelebrationsState.date === currentToday
+      ? seenCelebrationsState.keys
+      : {};
+
+  const unseenOccasionsToday = useMemo(
+    () => occasionsToday.filter((occ) => !seenCelebrationKeys[getCelebrationSeenItemKey(occ)]),
+    [occasionsToday, seenCelebrationKeys]
+  );
+
   const hasUnreadGroups =
-    Object.values(unreadGroupIds).some(Boolean) || occasionsToday.length > 0;
+    Object.values(unreadGroupIds).some(Boolean) || unseenOccasionsToday.length > 0;
 
   return (
     <main className="min-h-screen overflow-hidden">
@@ -1647,12 +1758,15 @@ function MainApp({
             initialInviteToken={initialInviteToken}
             unreadGroupIds={unreadGroupIds}
             occasionsToday={occasionsToday}
+            seenCelebrationKeys={seenCelebrationKeys}
             lastGroupActivity={lastGroupActivity}
             onRefreshOccasions={() => void refreshOccasions()}
+            onMarkGroupCelebrationsSeen={markGroupCelebrationsSeen}
             onActiveGroupChange={(groupId) => {
               activeViewedGroupIdRef.current = groupId;
               if (groupId) {
                 userGroupIdsRef.current.add(groupId);
+                markGroupCelebrationsSeen(groupId);
                 setUnreadGroupIds((prev) => {
                   if (!prev[groupId]) return prev;
                   const copy = { ...prev };

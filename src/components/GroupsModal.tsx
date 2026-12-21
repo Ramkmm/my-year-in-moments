@@ -100,10 +100,12 @@ export function GroupsModal({
   initialInviteToken,
   unreadGroupIds,
   occasionsToday,
+  seenCelebrationKeys,
   lastGroupActivity,
   onActiveGroupChange,
   onMomentsLoaded,
   onRefreshOccasions,
+  onMarkGroupCelebrationsSeen,
   onClose,
   onConsumeInviteToken,
   onStorageChanged,
@@ -114,10 +116,12 @@ export function GroupsModal({
   initialInviteToken: string;
   unreadGroupIds: Record<string, boolean>;
   occasionsToday: GroupOccasionToday[];
+  seenCelebrationKeys: Record<string, boolean>;
   lastGroupActivity: { groupId: string; ts: number } | null;
   onActiveGroupChange: (groupId: string) => void;
   onMomentsLoaded: (groupId: string, momentIds: string[]) => void;
   onRefreshOccasions?: () => void;
+  onMarkGroupCelebrationsSeen: (groupId: string) => void;
   onClose: () => void;
   onConsumeInviteToken: () => void;
   onStorageChanged?: () => void;
@@ -247,6 +251,7 @@ export function GroupsModal({
   };
 
   const handlePrefillWish = (occ: GroupOccasionToday) => {
+    onMarkGroupCelebrationsSeen(occ.group_id);
     const who = occ.display_name || 'Friend';
     const label = formatOccasionLabel(occ);
     if (occ.occasion_type === 'birthday') {
@@ -582,6 +587,7 @@ export function GroupsModal({
       setMomentDate('');
       setMomentLocation('');
       clearQueuedAttachments();
+      onMarkGroupCelebrationsSeen(selectedGroup.id);
       setNotice(`Posted moment to ${selectedGroup.name}.`);
       await loadDetails(selectedGroup.id, isSelectedExactOwner);
       onStorageChanged?.();
@@ -1005,10 +1011,18 @@ export function GroupsModal({
                     <div className="groups-list">
                       {ownedGroups.map((g) => {
                         const groupOccs = occasionsByGroupId[g.id] ?? [];
-                        const hasDot = Boolean(unreadGroupIds[g.id]) || groupOccs.length > 0;
+                        const unseenGroupOccs = groupOccs.filter(
+                          (occ) =>
+                            !seenCelebrationKeys[
+                              `${occ.group_id}:${occ.user_id}:${occ.occasion_type}:${occ.occasion_label}`
+                            ]
+                        );
+                        const hasDot = Boolean(unreadGroupIds[g.id]) || unseenGroupOccs.length > 0;
                         const dotTitle =
-                          groupOccs.length > 0
-                            ? groupOccs.map((o) => `Today is ${o.display_name}'s ${formatOccasionLabel(o)}`).join(' · ')
+                          unseenGroupOccs.length > 0
+                            ? unseenGroupOccs
+                                .map((o) => `Today is ${o.display_name}'s ${formatOccasionLabel(o)}`)
+                                .join(' · ')
                             : 'Unread group activity';
                         return (
                         <button
@@ -1056,10 +1070,18 @@ export function GroupsModal({
                     <div className="groups-list">
                       {joinedGroups.map((g) => {
                         const groupOccs = occasionsByGroupId[g.id] ?? [];
-                        const hasDot = Boolean(unreadGroupIds[g.id]) || groupOccs.length > 0;
+                        const unseenGroupOccs = groupOccs.filter(
+                          (occ) =>
+                            !seenCelebrationKeys[
+                              `${occ.group_id}:${occ.user_id}:${occ.occasion_type}:${occ.occasion_label}`
+                            ]
+                        );
+                        const hasDot = Boolean(unreadGroupIds[g.id]) || unseenGroupOccs.length > 0;
                         const dotTitle =
-                          groupOccs.length > 0
-                            ? groupOccs.map((o) => `Today is ${o.display_name}'s ${formatOccasionLabel(o)}`).join(' · ')
+                          unseenGroupOccs.length > 0
+                            ? unseenGroupOccs
+                                .map((o) => `Today is ${o.display_name}'s ${formatOccasionLabel(o)}`)
+                                .join(' · ')
                             : 'Unread group activity';
                         return (
                         <button
