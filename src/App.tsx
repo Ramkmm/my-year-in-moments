@@ -47,6 +47,7 @@ import {
 import { ChapterLightbox, type LightboxChapterItem } from './components/ChapterLightbox';
 import { GroupsModal } from './components/GroupsModal';
 import { EditorThumb, GalleryThumb, PhotoSurface } from './components/PhotoSurface';
+import { PlansModal } from './components/PlansModal';
 import { ProfileModal } from './components/ProfileModal';
 import { ShareControls } from './components/ShareControls';
 import { ShareView } from './components/ShareView';
@@ -324,6 +325,7 @@ function MainApp({
   const userGroupIdsRef = useRef<Set<string>>(new Set());
   const momentToGroupRef = useRef<Map<string, string>>(new Map());
   const [profileOpen, setProfileOpen] = useState<boolean>(false);
+  const [plansOpen, setPlansOpen] = useState<boolean>(false);
   const [avatarSignedUrl, setAvatarSignedUrl] = useState<string>('');
   const [newYearbookOpen, setNewYearbookOpen] = useState<boolean>(false);
   const [newYbTitle, setNewYbTitle] = useState<string>('');
@@ -482,6 +484,7 @@ function MainApp({
         userGroupIdsRef.current.clear();
         momentToGroupRef.current.clear();
         setProfileOpen(false);
+        setPlansOpen(false);
         setEditorOpen(false);
         setIsFullscreen(false);
         setNewYearbookOpen(false);
@@ -964,6 +967,22 @@ function MainApp({
             });
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'group_meetings' },
+        (payload) => {
+          const row = ((payload.new && Object.keys(payload.new).length > 0 ? payload.new : payload.old) ??
+            {}) as Record<string, unknown>;
+          const groupId = String(row.group_id ?? '');
+          const hostId = String(row.host_id ?? row.created_by ?? '');
+          if (!groupId) return;
+          if (payload.eventType === 'INSERT' && hostId !== authUser.id) {
+            void handleIncomingGroupActivity(groupId, hostId);
+          } else if (userGroupIdsRef.current.has(groupId)) {
+            setLastGroupActivity({ groupId, ts: Date.now() });
+          }
+        }
+      )
       .subscribe();
 
     return () => {
@@ -1031,9 +1050,14 @@ function MainApp({
           {isSupabaseConfigured && authUser && (
             <div className="nav-auth-group">
               {profile && activePlanLimit && (
-                <span className="plan-pill" title="Current plan & storage usage">
+                <button
+                  type="button"
+                  className="plan-pill plan-pill-btn"
+                  title="Compare Free, Pro & Prime plans & storage"
+                  onClick={() => setPlansOpen(true)}
+                >
                   <Cloud size={12} /> {describePlanSummary(profile, planLimits!)}
-                </span>
+                </button>
               )}
               <button type="button" className="nav-auth-btn nav-groups-btn" onClick={() => setGroupsOpen(true)}>
                 <Users size={13} /> Groups
@@ -1062,6 +1086,16 @@ function MainApp({
           )}
           {isSupabaseConfigured && authUser && (
             <>
+              {profile && activePlanLimit && (
+                <button
+                  type="button"
+                  className="mobile-edit-pill"
+                  onClick={() => setPlansOpen(true)}
+                  title="Plans & Storage"
+                >
+                  <Cloud size={12} /> {profile.plan.toUpperCase()}
+                </button>
+              )}
               <button type="button" className="mobile-edit-pill nav-groups-btn" onClick={() => setGroupsOpen(true)}>
                 <Users size={12} /> Groups
                 {hasUnreadGroups && <span className="unread-green-dot" aria-label="New group activity" />}
@@ -1927,12 +1961,14 @@ function MainApp({
             userId={authUser.id}
             profile={profile}
             planLimit={activePlanLimit}
+            primeYearlyPriceInr={planLimits?.prime.yearly_price_inr ?? 749}
             initialInviteToken={initialInviteToken}
             unreadGroupIds={unreadGroupIds}
             occasionsToday={occasionsToday}
             seenCelebrationKeys={seenCelebrationKeys}
             lastGroupActivity={lastGroupActivity}
             onRefreshOccasions={() => void refreshOccasions()}
+            onOpenPlans={() => setPlansOpen(true)}
             onMarkGroupCelebrationsSeen={markGroupCelebrationsSeen}
             onActiveGroupChange={(groupId) => {
               activeViewedGroupIdRef.current = groupId;
@@ -1980,6 +2016,16 @@ function MainApp({
                 .then(({ profile: refreshed }) => setProfile(refreshed))
                 .catch(() => {});
             }}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {plansOpen && authUser && profile && planLimits && (
+          <PlansModal
+            profile={profile}
+            planLimits={planLimits}
+            onClose={() => setPlansOpen(false)}
           />
         )}
       </AnimatePresence>

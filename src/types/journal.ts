@@ -51,6 +51,11 @@ export interface PlanLimitRow {
   max_private_groups: number;
   can_create_groups: boolean;
   monthly_price_inr: number;
+  yearly_price_inr: number;
+  can_set_group_banner: boolean;
+  can_host_group_meetings: boolean;
+  can_use_group_memes: boolean;
+  can_use_ai_suggestions: boolean;
 }
 
 export interface OtherOccasion {
@@ -143,7 +148,22 @@ export interface PrivateGroupRow {
   description: string | null;
   category: EventCategory;
   avatar_path: string | null;
+  banner_path?: string | null;
   created_at: string;
+}
+
+export type GroupMeetingMode = 'voice' | 'video';
+
+export interface GroupMeetingRow {
+  id: string;
+  group_id: string;
+  host_id: string;
+  mode: GroupMeetingMode;
+  room_slug: string;
+  title?: string | null;
+  status: string;
+  created_at: string;
+  ended_at?: string | null;
 }
 
 export interface GroupMemberRow {

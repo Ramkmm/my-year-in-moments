@@ -14,6 +14,8 @@ import {
   type GroupBlockedUserRow,
   type GroupContentReportRow,
   type GroupInviteRow,
+  type GroupMeetingMode,
+  type GroupMeetingRow,
   type GroupMemberProfile,
   type GroupMemberRow,
   type GroupMomentPhotoRow,
@@ -359,19 +361,80 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
 
   const { data: limitsData, error: limitsErr } = await supabase
     .from('plan_limits')
-    .select('tier, storage_limit_bytes, max_private_groups, can_create_groups, monthly_price_inr')
-    .order('monthly_price_inr', { ascending: true });
+    .select('*');
 
   if (limitsErr) throw new Error(formatCloudError(limitsErr));
 
   const fallbackLimits: Record<PlanTier, PlanLimitRow> = {
-    free: { tier: 'free', storage_limit_bytes: 50 * 1024 * 1024, max_private_groups: 0, can_create_groups: false, monthly_price_inr: 0 },
-    pro: { tier: 'pro', storage_limit_bytes: 1024 * 1024 * 1024, max_private_groups: 5, can_create_groups: true, monthly_price_inr: 199 },
-    prime: { tier: 'prime', storage_limit_bytes: 10 * 1024 * 1024 * 1024, max_private_groups: 25, can_create_groups: true, monthly_price_inr: 499 },
+    free: {
+      tier: 'free',
+      storage_limit_bytes: 50 * 1024 * 1024,
+      max_private_groups: 0,
+      can_create_groups: false,
+      monthly_price_inr: 0,
+      yearly_price_inr: 0,
+      can_set_group_banner: false,
+      can_host_group_meetings: false,
+      can_use_group_memes: false,
+      can_use_ai_suggestions: false,
+    },
+    pro: {
+      tier: 'pro',
+      storage_limit_bytes: 1024 * 1024 * 1024,
+      max_private_groups: 5,
+      can_create_groups: true,
+      monthly_price_inr: 39,
+      yearly_price_inr: 365,
+      can_set_group_banner: true,
+      can_host_group_meetings: false,
+      can_use_group_memes: false,
+      can_use_ai_suggestions: false,
+    },
+    prime: {
+      tier: 'prime',
+      storage_limit_bytes: 10 * 1024 * 1024 * 1024,
+      max_private_groups: 25,
+      can_create_groups: true,
+      monthly_price_inr: 79,
+      yearly_price_inr: 749,
+      can_set_group_banner: true,
+      can_host_group_meetings: true,
+      can_use_group_memes: true,
+      can_use_ai_suggestions: true,
+    },
   };
 
-  for (const row of (limitsData ?? []) as PlanLimitRow[]) {
-    fallbackLimits[row.tier] = row;
+  for (const raw of (limitsData ?? []) as Record<string, unknown>[]) {
+    const tier = raw.tier as PlanTier;
+    if (tier !== 'free' && tier !== 'pro' && tier !== 'prime') continue;
+    const base = fallbackLimits[tier];
+    fallbackLimits[tier] = {
+      tier,
+      storage_limit_bytes:
+        typeof raw.storage_limit_bytes === 'number' ? raw.storage_limit_bytes : base.storage_limit_bytes,
+      max_private_groups:
+        typeof raw.max_private_groups === 'number' ? raw.max_private_groups : base.max_private_groups,
+      can_create_groups:
+        typeof raw.can_create_groups === 'boolean' ? raw.can_create_groups : base.can_create_groups,
+      monthly_price_inr:
+        typeof raw.monthly_price_inr === 'number' ? raw.monthly_price_inr : base.monthly_price_inr,
+      yearly_price_inr:
+        typeof raw.yearly_price_inr === 'number' ? raw.yearly_price_inr : base.yearly_price_inr,
+      can_set_group_banner:
+        typeof raw.can_set_group_banner === 'boolean'
+          ? raw.can_set_group_banner
+          : base.can_set_group_banner,
+      can_host_group_meetings:
+        typeof raw.can_host_group_meetings === 'boolean'
+          ? raw.can_host_group_meetings
+          : base.can_host_group_meetings,
+      can_use_group_memes:
+        typeof raw.can_use_group_memes === 'boolean' ? raw.can_use_group_memes : base.can_use_group_memes,
+      can_use_ai_suggestions:
+        typeof raw.can_use_ai_suggestions === 'boolean'
+          ? raw.can_use_ai_suggestions
+          : base.can_use_ai_suggestions,
+    };
   }
 
   return { profile, planLimits: fallbackLimits };
@@ -1023,7 +1086,7 @@ export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> 
 
   const { data: ownedGroups, error: ownErr } = await supabase
     .from('private_groups')
-    .select('id, owner_id, name, description, category, avatar_path, created_at')
+    .select('id, owner_id, name, description, category, avatar_path, banner_path, created_at')
     .eq('owner_id', userId);
 
   if (ownErr) throw new Error(formatCloudError(ownErr));
@@ -1033,7 +1096,7 @@ export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> 
   if (memberGroupIds.length > 0) {
     const { data, error } = await supabase
       .from('private_groups')
-      .select('id, owner_id, name, description, category, avatar_path, created_at')
+      .select('id, owner_id, name, description, category, avatar_path, banner_path, created_at')
       .in('id', memberGroupIds);
     if (error) throw new Error(formatCloudError(error));
     joinedGroups = (data ?? []) as PrivateGroupRow[];
@@ -1066,7 +1129,7 @@ export async function createPrivateGroup(
       description: params.description.trim() || null,
       category: params.category,
     })
-    .select('id, owner_id, name, description, category, avatar_path, created_at')
+    .select('id, owner_id, name, description, category, avatar_path, banner_path, created_at')
     .single<PrivateGroupRow>();
 
   if (groupErr || !group) {
@@ -1129,6 +1192,153 @@ export async function removeGroupAvatar(groupId: string, avatarPath: string | nu
   if (avatarPath && avatarPath.startsWith(`groups/${groupId}/profile/`)) {
     await supabase.storage.from(BUCKET).remove([avatarPath]).catch(() => {});
   }
+}
+
+export async function uploadGroupBanner(
+  groupId: string,
+  file: Blob,
+  originalName?: string,
+  previousBannerPath?: string | null
+): Promise<{ storagePath: string; signedUrl: string }> {
+  const supabase = requireSupabase();
+  const buffer = await file.arrayBuffer();
+  const mimeType = file.type || 'image/jpeg';
+  const blob = new Blob([buffer], { type: mimeType });
+  const ext = extensionForMime(mimeType, originalName);
+  const uniqueName = `${crypto.randomUUID()}.${ext}`;
+  const storagePath = `groups/${groupId}/banner/${uniqueName}`;
+
+  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
+    contentType: mimeType,
+    upsert: false,
+  });
+
+  if (uploadErr) {
+    throw new Error(formatCloudError(uploadErr, 'upload'));
+  }
+
+  const { error: dbErr } = await supabase
+    .from('private_groups')
+    .update({ banner_path: storagePath })
+    .eq('id', groupId);
+
+  if (dbErr) {
+    await supabase.storage.from(BUCKET).remove([storagePath]).catch(() => {});
+    throw new Error(formatCloudError(dbErr, 'group'));
+  }
+
+  if (previousBannerPath && previousBannerPath.startsWith(`groups/${groupId}/banner/`)) {
+    await supabase.storage.from(BUCKET).remove([previousBannerPath]).catch(() => {});
+  }
+
+  const signed = await signStoragePaths([storagePath]);
+  return { storagePath, signedUrl: signed[storagePath] ?? '' };
+}
+
+export async function removeGroupBanner(groupId: string, bannerPath: string | null): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase
+    .from('private_groups')
+    .update({ banner_path: null })
+    .eq('id', groupId);
+  if (error) throw new Error(formatCloudError(error, 'group'));
+
+  if (bannerPath && bannerPath.startsWith(`groups/${groupId}/banner/`)) {
+    await supabase.storage.from(BUCKET).remove([bannerPath]).catch(() => {});
+  }
+}
+
+export function buildJitsiMeetingUrl(roomSlug: string, mode: GroupMeetingMode): string {
+  const cleanSlug = roomSlug.replace(/^\/+/, '');
+  return `https://jit.si/${cleanSlug}#config.startWithVideoMuted=${mode === 'voice' ? 'true' : 'false'}`;
+}
+
+function normalizeGroupMeetingRow(raw: Record<string, unknown>): GroupMeetingRow {
+  const rawMode = String(raw.mode ?? 'video').toLowerCase();
+  const mode: GroupMeetingMode = rawMode === 'voice' ? 'voice' : 'video';
+  return {
+    id: String(raw.id ?? ''),
+    group_id: String(raw.group_id ?? ''),
+    host_id: String(raw.host_id ?? raw.created_by ?? raw.user_id ?? ''),
+    mode,
+    room_slug: String(raw.room_slug ?? ''),
+    title: typeof raw.title === 'string' ? raw.title : null,
+    status: String(raw.status ?? 'active'),
+    created_at: String(raw.created_at ?? ''),
+    ended_at: typeof raw.ended_at === 'string' ? raw.ended_at : null,
+  };
+}
+
+export async function fetchActiveGroupMeetings(groupId: string): Promise<GroupMeetingRow[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from('group_meetings')
+    .select('*')
+    .eq('group_id', groupId)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    throw new Error(formatCloudError(error, 'group'));
+  }
+
+  return ((data ?? []) as Record<string, unknown>[])
+    .map(normalizeGroupMeetingRow)
+    .filter((m) => m.status.toLowerCase() === 'active' && !m.ended_at && Boolean(m.room_slug));
+}
+
+export async function createGroupMeeting(
+  groupId: string,
+  hostId: string,
+  mode: GroupMeetingMode,
+  title?: string
+): Promise<GroupMeetingRow> {
+  const supabase = requireSupabase();
+  const roomSlug = `myyear-${groupId.slice(0, 8)}-${crypto.randomUUID().slice(0, 8)}`;
+  const cleanTitle = title?.trim() || (mode === 'voice' ? 'Group Voice Call' : 'Group Video Meeting');
+
+  const candidates: Record<string, unknown>[] = [
+    { group_id: groupId, host_id: hostId, mode, room_slug: roomSlug, title: cleanTitle, status: 'active' },
+    { group_id: groupId, host_id: hostId, mode, room_slug: roomSlug, status: 'active' },
+    { group_id: groupId, created_by: hostId, mode, room_slug: roomSlug, status: 'active' },
+    { group_id: groupId, mode, room_slug: roomSlug },
+  ];
+
+  let lastErr: unknown = null;
+  for (const payload of candidates) {
+    const res = await supabase
+      .from('group_meetings')
+      .insert(payload)
+      .select('*')
+      .single<Record<string, unknown>>();
+    if (!res.error && res.data) {
+      return normalizeGroupMeetingRow(res.data);
+    }
+    lastErr = res.error;
+    if (!isMissingColumnError(res.error)) {
+      throw new Error(formatCloudError(res.error, 'group'));
+    }
+  }
+
+  throw new Error(formatCloudError(lastErr, 'group'));
+}
+
+export async function endGroupMeeting(meetingId: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase
+    .from('group_meetings')
+    .update({ status: 'ended', ended_at: new Date().toISOString() })
+    .eq('id', meetingId);
+
+  if (error && isMissingColumnError(error)) {
+    const fallback = await supabase
+      .from('group_meetings')
+      .update({ status: 'ended' })
+      .eq('id', meetingId);
+    if (fallback.error) throw new Error(formatCloudError(fallback.error, 'group'));
+    return;
+  }
+
+  if (error) throw new Error(formatCloudError(error, 'group'));
 }
 
 function isMissingColumnError(err: unknown): boolean {

@@ -8,6 +8,7 @@ import {
   Camera,
   Check,
   Copy,
+  Crown,
   Download,
   ExternalLink,
   FileText,
@@ -18,26 +19,35 @@ import {
   MapPin,
   Maximize2,
   MessageSquare,
+  Phone,
+  PhoneOff,
   Plus,
   Send,
   ShieldAlert,
   ShieldCheck,
+  Smile,
   Sparkles,
   Trash2,
   Upload,
   User as UserIcon,
   Users,
+  Video,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
   acceptGroupInvite,
   blockGroupMember,
+  buildJitsiMeetingUrl,
   createGroupInvite,
+  createGroupMeeting,
   createGroupMoment,
   createGroupMomentReply,
   createPrivateGroup,
   deleteGroupMoment,
   deleteGroupMomentReply,
+  endGroupMeeting,
+  fetchActiveGroupMeetings,
   fetchBlockedGroupUsers,
   fetchGroupContentReports,
   fetchGroupDetails,
@@ -47,12 +57,23 @@ import {
   getLocalTodayIsoDate,
   inspectSuspiciousLinks,
   removeGroupAvatar,
+  removeGroupBanner,
   reportGroupContent,
   signStoragePaths,
   unblockGroupUser,
   updateGroupReportStatus,
   uploadGroupAvatar,
+  uploadGroupBanner,
 } from '../lib/cloudStore';
+import {
+  MEME_TEMPLATES,
+  encodeMemeReply,
+  generateAiSuggestions,
+  getMemeTemplateById,
+  parseMemeReply,
+  renderMemeCardToPngFile,
+  type AiSuggestionDraft,
+} from '../lib/groupPrimeHelpers';
 import {
   GROUP_CATEGORIES,
   MAX_GROUP_ATTACHMENT_BYTES,
@@ -67,6 +88,8 @@ import {
   type GroupBlockedUserRow,
   type GroupContentReportRow,
   type GroupInviteRow,
+  type GroupMeetingMode,
+  type GroupMeetingRow,
   type GroupMemberProfile,
   type GroupMomentWithPhotos,
   type GroupOccasionToday,
@@ -98,6 +121,7 @@ export function GroupsModal({
   userId,
   profile,
   planLimit,
+  primeYearlyPriceInr = 749,
   initialInviteToken,
   unreadGroupIds,
   occasionsToday,
@@ -106,6 +130,7 @@ export function GroupsModal({
   onActiveGroupChange,
   onMomentsLoaded,
   onRefreshOccasions,
+  onOpenPlans,
   onMarkGroupCelebrationsSeen,
   onClose,
   onConsumeInviteToken,
@@ -114,6 +139,7 @@ export function GroupsModal({
   userId: string;
   profile: ProfileRow;
   planLimit: PlanLimitRow;
+  primeYearlyPriceInr?: number;
   initialInviteToken: string;
   unreadGroupIds: Record<string, boolean>;
   occasionsToday: GroupOccasionToday[];
@@ -122,6 +148,7 @@ export function GroupsModal({
   onActiveGroupChange: (groupId: string) => void;
   onMomentsLoaded: (groupId: string, momentIds: string[]) => void;
   onRefreshOccasions?: () => void;
+  onOpenPlans?: () => void;
   onMarkGroupCelebrationsSeen: (groupId: string) => void;
   onClose: () => void;
   onConsumeInviteToken: () => void;
@@ -160,8 +187,34 @@ export function GroupsModal({
   const [groupCategory, setGroupCategory] = useState<EventCategory>('personal');
   const [creating, setCreating] = useState(false);
 
-  // Group profile photo upload state
+  // Group profile photo & banner upload state
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [uploadingBanner, setUploadingBanner] = useState(false);
+
+  // Live meetings state (Prime hosts; all group members can join)
+  const [activeMeetings, setActiveMeetings] = useState<GroupMeetingRow[]>([]);
+  const [startingMeetingMode, setStartingMeetingMode] = useState<GroupMeetingMode | ''>('');
+  const [endingMeetingId, setEndingMeetingId] = useState<string>('');
+  const [joinedMeeting, setJoinedMeeting] = useState<GroupMeetingRow | null>(null);
+
+  // Prime Composer Meme & AI state
+  const [composerMemeOpen, setComposerMemeOpen] = useState(false);
+  const [memeTemplateId, setMemeTemplateId] = useState(MEME_TEMPLATES[0].id);
+  const [memeTopText, setMemeTopText] = useState(MEME_TEMPLATES[0].defaultTop);
+  const [memeBottomText, setMemeBottomText] = useState(MEME_TEMPLATES[0].defaultBottom);
+  const [generatingMemePng, setGeneratingMemePng] = useState(false);
+
+  const [composerAiOpen, setComposerAiOpen] = useState(false);
+  const [aiKeywords, setAiKeywords] = useState('');
+  const [composerAiDrafts, setComposerAiDrafts] = useState<AiSuggestionDraft[]>([]);
+
+  // Prime Reply Meme & AI state
+  const [replyMemeMomentId, setReplyMemeMomentId] = useState('');
+  const [replyMemeTemplateId, setReplyMemeTemplateId] = useState(MEME_TEMPLATES[0].id);
+  const [replyMemeTop, setReplyMemeTop] = useState(MEME_TEMPLATES[0].defaultTop);
+  const [replyMemeBottom, setReplyMemeBottom] = useState(MEME_TEMPLATES[0].defaultBottom);
+  const [replyAiMomentId, setReplyAiMomentId] = useState('');
+  const [replyAiDrafts, setReplyAiDrafts] = useState<AiSuggestionDraft[]>([]);
 
   // Group Moment composer state (multi-attachment)
   const [momentTitle, setMomentTitle] = useState('');
@@ -280,9 +333,9 @@ export function GroupsModal({
     try {
       const list = await fetchUserGroups(userId);
       setGroups(list);
-      const avatarPaths = list.map((g) => g.avatar_path ?? '').filter(Boolean);
-      const signedAvatars = await signStoragePaths(avatarPaths).catch(() => ({}));
-      setAvatarSignedUrls(signedAvatars);
+      const mediaPaths = list.flatMap((g) => [g.avatar_path ?? '', g.banner_path ?? '']).filter(Boolean);
+      const signedMedia = await signStoragePaths(mediaPaths).catch(() => ({}));
+      setAvatarSignedUrls(signedMedia);
 
       if (preferId && list.some((g) => g.id === preferId)) {
         setSelectedGroupId(preferId);
@@ -309,15 +362,17 @@ export function GroupsModal({
       setMemberAvatarUrls({});
       setBlockedUsers([]);
       setOpenReports([]);
+      setActiveMeetings([]);
       return;
     }
     if (!silent) setDetailsLoading(true);
     try {
-      const [detailsRes, membersRes, blockedRes, reportsRes] = await Promise.allSettled([
+      const [detailsRes, membersRes, blockedRes, reportsRes, meetingsRes] = await Promise.allSettled([
         fetchGroupDetails(groupId),
         fetchGroupMembers(groupId),
         ownerFlag ? fetchBlockedGroupUsers(groupId) : Promise.resolve([] as GroupBlockedUserRow[]),
         ownerFlag ? fetchGroupContentReports(groupId) : Promise.resolve([] as GroupContentReportRow[]),
+        fetchActiveGroupMeetings(groupId),
       ]);
 
       if (detailsRes.status === 'fulfilled') {
@@ -368,6 +423,12 @@ export function GroupsModal({
       } else if (!silent) {
         setOpenReports([]);
       }
+
+      if (meetingsRes.status === 'fulfilled') {
+        setActiveMeetings(meetingsRes.value);
+      } else if (!silent) {
+        setActiveMeetings([]);
+      }
     } finally {
       if (!silent) setDetailsLoading(false);
     }
@@ -393,6 +454,11 @@ export function GroupsModal({
       setConfirmBlockUserId('');
       setReportPickerKey('');
       setLightboxState(null);
+      setJoinedMeeting(null);
+      setComposerMemeOpen(false);
+      setComposerAiOpen(false);
+      setReplyMemeMomentId('');
+      setReplyAiMomentId('');
     }
   }, [selectedGroupId]);
 
@@ -518,6 +584,198 @@ export function GroupsModal({
     } catch (err) {
       setError(formatCloudError(err, 'group'));
     }
+  };
+
+  const handleGroupBannerUpload = async (file: File) => {
+    if (!selectedGroup || !isSelectedExactOwner || !planLimit.can_set_group_banner) return;
+    const validType =
+      ['image/jpeg', 'image/png', 'image/webp'].includes(file.type) ||
+      /\.(jpe?g|png|webp)$/i.test(file.name);
+    if (!validType) {
+      setError('Please choose a JPG, PNG, or WebP photograph for the group banner.');
+      return;
+    }
+
+    setError('');
+    setNotice('');
+    setUploadingBanner(true);
+    try {
+      const { storagePath, signedUrl } = await uploadGroupBanner(
+        selectedGroup.id,
+        file,
+        file.name,
+        selectedGroup.banner_path
+      );
+      setGroups((prev) =>
+        prev.map((g) => (g.id === selectedGroup.id ? { ...g, banner_path: storagePath } : g))
+      );
+      setAvatarSignedUrls((prev) => ({ ...prev, [storagePath]: signedUrl }));
+      setNotice('Updated group cover banner.');
+      onStorageChanged?.();
+    } catch (err) {
+      setError(formatCloudError(err, 'upload'));
+    } finally {
+      setUploadingBanner(false);
+    }
+  };
+
+  const handleRemoveGroupBanner = async () => {
+    if (!selectedGroup || !selectedGroup.banner_path || !isSelectedExactOwner) return;
+    setError('');
+    setNotice('');
+    try {
+      const oldPath = selectedGroup.banner_path;
+      await removeGroupBanner(selectedGroup.id, oldPath);
+      setGroups((prev) => prev.map((g) => (g.id === selectedGroup.id ? { ...g, banner_path: null } : g)));
+      setAvatarSignedUrls((prev) => {
+        const copy = { ...prev };
+        delete copy[oldPath];
+        return copy;
+      });
+      setNotice('Removed group cover banner.');
+      onStorageChanged?.();
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    }
+  };
+
+  const handleStartMeeting = async (mode: GroupMeetingMode) => {
+    if (!selectedGroup || !planLimit.can_host_group_meetings) return;
+    setError('');
+    setNotice('');
+    setStartingMeetingMode(mode);
+    try {
+      const created = await createGroupMeeting(
+        selectedGroup.id,
+        userId,
+        mode,
+        `${selectedGroup.name} ${mode === 'voice' ? 'Voice Call' : 'Video Meeting'}`
+      );
+      setActiveMeetings((prev) => [created, ...prev.filter((m) => m.id !== created.id)]);
+      setJoinedMeeting(created);
+      setNotice(
+        mode === 'voice'
+          ? 'Live voice call started for all members in this group.'
+          : 'Live video meeting started for all members in this group.'
+      );
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setStartingMeetingMode('');
+    }
+  };
+
+  const handleEndMeeting = async (meetingId: string) => {
+    if (!selectedGroup) return;
+    setError('');
+    setNotice('');
+    setEndingMeetingId(meetingId);
+    try {
+      await endGroupMeeting(meetingId);
+      setActiveMeetings((prev) => prev.filter((m) => m.id !== meetingId));
+      if (joinedMeeting?.id === meetingId) {
+        setJoinedMeeting(null);
+      }
+      setNotice('Meeting ended.');
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setEndingMeetingId('');
+    }
+  };
+
+  const handleAttachMemePng = async () => {
+    if (!planLimit.can_use_group_memes) return;
+    setError('');
+    setGeneratingMemePng(true);
+    try {
+      const file = await renderMemeCardToPngFile({
+        templateId: memeTemplateId,
+        topText: memeTopText,
+        bottomText: memeBottomText,
+      });
+      const previewUrl = URL.createObjectURL(file);
+      setMomentAttachments((prev) => [
+        ...prev,
+        { id: crypto.randomUUID(), file, previewUrl, kind: 'image' },
+      ]);
+      if (!momentTitle.trim()) {
+        setMomentTitle(memeTopText.trim() || getMemeTemplateById(memeTemplateId).name);
+      }
+      setComposerMemeOpen(false);
+      setNotice('Attached meme card PNG to your moment.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not render meme card.');
+    } finally {
+      setGeneratingMemePng(false);
+    }
+  };
+
+  const handleSendMemeReply = async (momentId: string) => {
+    if (!selectedGroup || !planLimit.can_use_group_memes) return;
+    setError('');
+    setPostingReplyId(momentId);
+    try {
+      const payload = encodeMemeReply(replyMemeTemplateId, replyMemeTop, replyMemeBottom);
+      await createGroupMomentReply(userId, momentId, payload);
+      setReplyMemeMomentId('');
+      await loadDetails(selectedGroup.id, isSelectedExactOwner);
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setPostingReplyId('');
+    }
+  };
+
+  const openComposerAiSuggestions = () => {
+    if (!selectedGroup || !planLimit.can_use_ai_suggestions) return;
+    const nextOpen = !composerAiOpen;
+    setComposerAiOpen(nextOpen);
+    if (nextOpen) {
+      setComposerAiDrafts(
+        generateAiSuggestions({
+          context: 'moment',
+          groupName: selectedGroup.name,
+          groupCategory: selectedGroup.category,
+          keywords: aiKeywords,
+          occasionsToday: selectedGroupOccasions,
+        })
+      );
+    }
+  };
+
+  const refreshComposerAiSuggestions = () => {
+    if (!selectedGroup) return;
+    setComposerAiDrafts(
+      generateAiSuggestions({
+        context: 'moment',
+        groupName: selectedGroup.name,
+        groupCategory: selectedGroup.category,
+        keywords: aiKeywords,
+        occasionsToday: selectedGroupOccasions,
+      })
+    );
+  };
+
+  const openReplyAiSuggestions = (momentId: string, momentTitleVal: string, momentStoryVal: string) => {
+    if (!selectedGroup || !planLimit.can_use_ai_suggestions) return;
+    if (replyAiMomentId === momentId) {
+      setReplyAiMomentId('');
+      return;
+    }
+    setReplyAiMomentId(momentId);
+    setReplyMemeMomentId('');
+    setReplyAiDrafts(
+      generateAiSuggestions({
+        context: 'reply',
+        groupName: selectedGroup.name,
+        groupCategory: selectedGroup.category,
+        keywords: replyDrafts[momentId] ?? '',
+        occasionsToday: selectedGroupOccasions,
+        momentTitle: momentTitleVal,
+        momentStory: momentStoryVal,
+      })
+    );
   };
 
   const handlePickMomentFiles = (fileList: FileList | null) => {
@@ -849,8 +1107,14 @@ export function GroupsModal({
   };
 
   const canCreate = planLimit.can_create_groups && profile.plan !== 'free';
+  const canSetBanner = Boolean(planLimit.can_set_group_banner);
+  const canHostMeetings = Boolean(planLimit.can_host_group_meetings);
+  const canUseMemes = Boolean(planLimit.can_use_group_memes);
+  const canUseAi = Boolean(planLimit.can_use_ai_suggestions);
   const selectedGroupAvatarUrl =
     selectedGroup?.avatar_path ? avatarSignedUrls[selectedGroup.avatar_path] ?? '' : '';
+  const selectedGroupBannerUrl =
+    selectedGroup?.banner_path ? avatarSignedUrls[selectedGroup.banner_path] ?? '' : '';
 
   const resolveAuthor = (authorId: string) => {
     const member = memberById.get(authorId);
@@ -1135,6 +1399,62 @@ export function GroupsModal({
                 </div>
               ) : (
                 <>
+                  <div className="group-banner-wrap">
+                    {selectedGroupBannerUrl ? (
+                      <img src={selectedGroupBannerUrl} alt={`${selectedGroup.name} cover banner`} className="group-banner-img" />
+                    ) : (
+                      <div className="group-banner-fallback">
+                        <span>{categoryLabel(selectedGroup.category)} CIRCLE</span>
+                        <strong>{selectedGroup.name}</strong>
+                      </div>
+                    )}
+                    {isSelectedExactOwner && (
+                      <div className="group-banner-controls">
+                        {canSetBanner ? (
+                          <>
+                            <label className="upload-button group-banner-btn">
+                              <Camera size={12} />{' '}
+                              {uploadingBanner
+                                ? 'Uploading...'
+                                : selectedGroup.banner_path
+                                  ? 'Change Banner'
+                                  : 'Upload Banner'}
+                              <input
+                                type="file"
+                                accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                                disabled={uploadingBanner}
+                                onChange={(e) => {
+                                  const input = e.currentTarget;
+                                  const file = input.files?.[0];
+                                  input.value = '';
+                                  if (file) void handleGroupBannerUpload(file);
+                                }}
+                              />
+                            </label>
+                            {selectedGroup.banner_path && (
+                              <button
+                                type="button"
+                                className="remove-photo group-banner-btn"
+                                onClick={() => void handleRemoveGroupBanner()}
+                              >
+                                <Trash2 size={12} /> Remove Banner
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="prime-lock-badge"
+                            onClick={() => onOpenPlans?.()}
+                            title="Upgrade to Pro or Prime to set a group cover banner"
+                          >
+                            <Lock size={11} /> Cover Banner · Pro / Prime
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   <div className="group-detail-head">
                     <div className="group-profile-header">
                       <div className="group-avatar-circle">
@@ -1184,6 +1504,104 @@ export function GroupsModal({
                     <span className="group-role-badge">
                       {categoryLabel(selectedGroup.category)} · {selectedGroup.role.toUpperCase()}
                     </span>
+                  </div>
+
+                  <div className="group-meetings-bar">
+                    <div className="group-meetings-launchers">
+                      {canHostMeetings ? (
+                        <>
+                          <button
+                            type="button"
+                            className="share-chip group-call-btn"
+                            disabled={startingMeetingMode !== ''}
+                            onClick={() => void handleStartMeeting('voice')}
+                          >
+                            <Phone size={12} />{' '}
+                            {startingMeetingMode === 'voice' ? 'Starting call...' : 'Start Voice Call'}
+                          </button>
+                          <button
+                            type="button"
+                            className="share-chip group-call-btn"
+                            disabled={startingMeetingMode !== ''}
+                            onClick={() => void handleStartMeeting('video')}
+                          >
+                            <Video size={12} />{' '}
+                            {startingMeetingMode === 'video' ? 'Starting meeting...' : 'Start Video Meeting'}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="prime-lock-badge"
+                            onClick={() => onOpenPlans?.()}
+                            title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) to host Voice Calls`}
+                          >
+                            <Phone size={12} /> Start Voice Call <Crown size={11} /> PRIME · ₹{primeYearlyPriceInr}/yr
+                          </button>
+                          <button
+                            type="button"
+                            className="prime-lock-badge"
+                            onClick={() => onOpenPlans?.()}
+                            title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) to host Video Meetings`}
+                          >
+                            <Video size={12} /> Start Video Meeting <Crown size={11} /> PRIME · ₹{primeYearlyPriceInr}/yr
+                          </button>
+                        </>
+                      )}
+                    </div>
+
+                    {activeMeetings.length > 0 && (
+                      <div className="group-live-meetings-list">
+                        {activeMeetings.map((mtg) => {
+                          const hostInfo = resolveAuthor(mtg.host_id);
+                          const canEnd = mtg.host_id === userId || isSelectedExactOwner;
+                          const meetingHref = buildJitsiMeetingUrl(mtg.room_slug, mtg.mode);
+                          return (
+                            <div className="group-live-meeting-banner" key={mtg.id}>
+                              <div className="group-live-meeting-info">
+                                <span className="live-meeting-dot" aria-hidden="true" />
+                                <div>
+                                  <strong>
+                                    Live {mtg.mode === 'voice' ? 'Voice Call' : 'Video Meeting'}
+                                    {mtg.title ? `: ${mtg.title}` : ''}
+                                  </strong>
+                                  <span>Hosted by {hostInfo.label}</span>
+                                </div>
+                              </div>
+                              <div className="group-live-meeting-actions">
+                                <button
+                                  type="button"
+                                  className="button button-dark group-join-call-btn"
+                                  onClick={() => setJoinedMeeting(mtg)}
+                                >
+                                  {mtg.mode === 'voice' ? <Phone size={12} /> : <Video size={12} />} Join Meeting
+                                </button>
+                                <a
+                                  href={meetingHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="share-chip"
+                                >
+                                  <ExternalLink size={11} /> New tab
+                                </a>
+                                {canEnd && (
+                                  <button
+                                    type="button"
+                                    className="remove-photo danger"
+                                    disabled={endingMeetingId === mtg.id}
+                                    onClick={() => void handleEndMeeting(mtg.id)}
+                                  >
+                                    <PhoneOff size={12} />{' '}
+                                    {endingMeetingId === mtg.id ? 'Ending...' : 'End Meeting'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
 
                   {selectedGroupOccasions.length > 0 && (
@@ -1262,6 +1680,159 @@ export function GroupsModal({
                       value={momentStory}
                       onChange={(e) => setMomentStory(e.target.value)}
                     />
+                    <div className="group-prime-tools-row">
+                      {canUseMemes ? (
+                        <button
+                          type="button"
+                          className={`share-chip ${composerMemeOpen ? 'active' : ''}`}
+                          onClick={() => {
+                            setComposerMemeOpen((v) => !v);
+                            setComposerAiOpen(false);
+                          }}
+                        >
+                          <Smile size={12} /> Meme / Celebration Card
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="prime-lock-badge"
+                          onClick={() => onOpenPlans?.()}
+                          title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) for Meme & Celebration Cards`}
+                        >
+                          <Smile size={12} /> Meme Card <Crown size={11} /> PRIME · ₹{primeYearlyPriceInr}/yr
+                        </button>
+                      )}
+
+                      {canUseAi ? (
+                        <button
+                          type="button"
+                          className={`share-chip ${composerAiOpen ? 'active' : ''}`}
+                          onClick={openComposerAiSuggestions}
+                        >
+                          <Wand2 size={12} /> AI Suggest
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="prime-lock-badge"
+                          onClick={() => onOpenPlans?.()}
+                          title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) for AI Caption & Wish Suggestions`}
+                        >
+                          <Wand2 size={12} /> AI Suggest <Crown size={11} /> PRIME · ₹{primeYearlyPriceInr}/yr
+                        </button>
+                      )}
+                    </div>
+
+                    {canUseMemes && composerMemeOpen && (
+                      <div className="prime-tool-drawer">
+                        <div className="prime-tool-head">
+                          <strong>Meme &amp; Celebration Card Generator</strong>
+                          <button type="button" className="remove-photo" onClick={() => setComposerMemeOpen(false)}>
+                            Close
+                          </button>
+                        </div>
+                        <div className="meme-template-pills">
+                          {MEME_TEMPLATES.map((tpl) => (
+                            <button
+                              type="button"
+                              key={tpl.id}
+                              className={`share-chip ${memeTemplateId === tpl.id ? 'active' : ''}`}
+                              onClick={() => {
+                                setMemeTemplateId(tpl.id);
+                                setMemeTopText(tpl.defaultTop);
+                                setMemeBottomText(tpl.defaultBottom);
+                              }}
+                            >
+                              {tpl.category}
+                            </button>
+                          ))}
+                        </div>
+                        {(() => {
+                          const tpl = getMemeTemplateById(memeTemplateId);
+                          return (
+                            <div
+                              className="styled-meme-card"
+                              style={{ background: `linear-gradient(135deg, ${tpl.bgStart}, ${tpl.bgEnd})` }}
+                            >
+                              <span className="styled-meme-kicker" style={{ color: tpl.accent }}>
+                                ✦ {tpl.category.toUpperCase()} ✦
+                              </span>
+                              <strong className="styled-meme-top">{memeTopText || tpl.defaultTop}</strong>
+                              <span className="styled-meme-bottom">{memeBottomText || tpl.defaultBottom}</span>
+                            </div>
+                          );
+                        })()}
+                        <div className="group-moment-row">
+                          <input
+                            type="text"
+                            placeholder="Top caption text"
+                            value={memeTopText}
+                            onChange={(e) => setMemeTopText(e.target.value)}
+                          />
+                          <input
+                            type="text"
+                            placeholder="Bottom caption text"
+                            value={memeBottomText}
+                            onChange={(e) => setMemeBottomText(e.target.value)}
+                          />
+                        </div>
+                        <div className="prime-tool-actions">
+                          <button
+                            type="button"
+                            className="button button-dark"
+                            disabled={generatingMemePng}
+                            onClick={() => void handleAttachMemePng()}
+                          >
+                            <Smile size={13} /> {generatingMemePng ? 'Rendering PNG...' : 'Attach Meme Card PNG'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {canUseAi && composerAiOpen && (
+                      <div className="prime-tool-drawer">
+                        <div className="prime-tool-head">
+                          <strong>AI Caption &amp; Wish Suggestions</strong>
+                          <button type="button" className="remove-photo" onClick={() => setComposerAiOpen(false)}>
+                            Close
+                          </button>
+                        </div>
+                        <div className="group-invite-join">
+                          <input
+                            type="text"
+                            placeholder="Keywords (e.g. beach trip, batch 2018, birthday cake)"
+                            value={aiKeywords}
+                            onChange={(e) => setAiKeywords(e.target.value)}
+                          />
+                          <button type="button" className="share-chip" onClick={refreshComposerAiSuggestions}>
+                            <Wand2 size={12} /> Refresh ideas
+                          </button>
+                        </div>
+                        <div className="ai-suggestions-list">
+                          {composerAiDrafts.map((draft, idx) => (
+                            <div className="ai-suggestion-card" key={`${draft.label}-${idx}`}>
+                              <div className="ai-suggestion-top">
+                                <span>{draft.label}</span>
+                                <button
+                                  type="button"
+                                  className="share-chip"
+                                  onClick={() => {
+                                    setMomentTitle(draft.title);
+                                    setMomentStory(draft.body);
+                                    setComposerAiOpen(false);
+                                    setNotice('Inserted AI draft into your moment composer.');
+                                  }}
+                                >
+                                  Use draft
+                                </button>
+                              </div>
+                              <strong>{draft.title}</strong>
+                              <p>{draft.body}</p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     {momentAttachments.length > 0 && (
                       <div className="group-queued-grid">
                         {momentAttachments.map((att) => (
@@ -1747,7 +2318,29 @@ export function GroupsModal({
                                             </button>
                                           )}
                                         </div>
-                                        <p>{rep.body}</p>
+                                        {(() => {
+                                          const parsedMeme = parseMemeReply(rep.body);
+                                          if (!parsedMeme) {
+                                            return <p>{rep.body}</p>;
+                                          }
+                                          const tpl = getMemeTemplateById(parsedMeme.templateId);
+                                          return (
+                                            <div
+                                              className="styled-meme-card styled-meme-card-sm"
+                                              style={{
+                                                background: `linear-gradient(135deg, ${tpl.bgStart}, ${tpl.bgEnd})`,
+                                              }}
+                                            >
+                                              <span className="styled-meme-kicker" style={{ color: tpl.accent }}>
+                                                ✦ {tpl.category.toUpperCase()} ✦
+                                              </span>
+                                              <strong className="styled-meme-top">{parsedMeme.topText}</strong>
+                                              {parsedMeme.bottomText && (
+                                                <span className="styled-meme-bottom">{parsedMeme.bottomText}</span>
+                                              )}
+                                            </div>
+                                          );
+                                        })()}
                                         {reportPickerKey === `reply:${rep.id}` && rep.author_id !== userId && (
                                           <div className="report-reason-picker" role="group" aria-label="Report reply reason">
                                             <span className="report-reason-label">Report:</span>
@@ -1806,6 +2399,47 @@ export function GroupsModal({
                                     setReplyDrafts((prev) => ({ ...prev, [moment.id]: e.target.value }))
                                   }
                                 />
+                                {canUseMemes ? (
+                                  <button
+                                    type="button"
+                                    className="share-chip"
+                                    title="Send a Meme or Celebration Card"
+                                    onClick={() => {
+                                      setReplyMemeMomentId((prev) => (prev === moment.id ? '' : moment.id));
+                                      setReplyAiMomentId('');
+                                    }}
+                                  >
+                                    <Smile size={11} /> Meme
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="prime-lock-badge prime-lock-sm"
+                                    onClick={() => onOpenPlans?.()}
+                                    title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) to send Meme Cards`}
+                                  >
+                                    <Crown size={10} /> PRIME
+                                  </button>
+                                )}
+                                {canUseAi ? (
+                                  <button
+                                    type="button"
+                                    className="share-chip"
+                                    title="AI Reply Suggestions"
+                                    onClick={() => openReplyAiSuggestions(moment.id, moment.title, moment.story)}
+                                  >
+                                    <Wand2 size={11} /> AI
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="prime-lock-badge prime-lock-sm"
+                                    onClick={() => onOpenPlans?.()}
+                                    title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) for AI Reply Suggestions`}
+                                  >
+                                    <Wand2 size={10} /> PRIME
+                                  </button>
+                                )}
                                 <button
                                   type="submit"
                                   className="share-chip"
@@ -1814,6 +2448,83 @@ export function GroupsModal({
                                   <Send size={11} /> {postingReplyId === moment.id ? '...' : 'Reply'}
                                 </button>
                               </form>
+
+                              {canUseMemes && replyMemeMomentId === moment.id && (
+                                <div className="prime-tool-drawer prime-reply-drawer">
+                                  <div className="meme-template-pills">
+                                    {MEME_TEMPLATES.map((tpl) => (
+                                      <button
+                                        type="button"
+                                        key={tpl.id}
+                                        className={`share-chip ${replyMemeTemplateId === tpl.id ? 'active' : ''}`}
+                                        onClick={() => {
+                                          setReplyMemeTemplateId(tpl.id);
+                                          setReplyMemeTop(tpl.defaultTop);
+                                          setReplyMemeBottom(tpl.defaultBottom);
+                                        }}
+                                      >
+                                        {tpl.category}
+                                      </button>
+                                    ))}
+                                  </div>
+                                  <div className="group-moment-row">
+                                    <input
+                                      type="text"
+                                      placeholder="Top caption"
+                                      value={replyMemeTop}
+                                      onChange={(e) => setReplyMemeTop(e.target.value)}
+                                    />
+                                    <input
+                                      type="text"
+                                      placeholder="Bottom caption"
+                                      value={replyMemeBottom}
+                                      onChange={(e) => setReplyMemeBottom(e.target.value)}
+                                    />
+                                  </div>
+                                  <div className="prime-tool-actions">
+                                    <button
+                                      type="button"
+                                      className="share-chip"
+                                      disabled={postingReplyId === moment.id}
+                                      onClick={() => void handleSendMemeReply(moment.id)}
+                                    >
+                                      <Smile size={11} /> Send Meme Card
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="remove-photo"
+                                      onClick={() => setReplyMemeMomentId('')}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {canUseAi && replyAiMomentId === moment.id && (
+                                <div className="prime-tool-drawer prime-reply-drawer">
+                                  <div className="ai-suggestions-list">
+                                    {replyAiDrafts.map((draft, idx) => (
+                                      <div className="ai-suggestion-card" key={`${draft.label}-${idx}`}>
+                                        <div className="ai-suggestion-top">
+                                          <span>{draft.label}</span>
+                                          <button
+                                            type="button"
+                                            className="share-chip"
+                                            onClick={() => {
+                                              setReplyDrafts((prev) => ({ ...prev, [moment.id]: draft.body }));
+                                              setReplyAiMomentId('');
+                                            }}
+                                          >
+                                            Insert
+                                          </button>
+                                        </div>
+                                        <p>{draft.body}</p>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           </article>
                         );
@@ -2022,6 +2733,64 @@ export function GroupsModal({
                 );
               })()}
             </div>
+          </div>
+        </div>
+      )}
+
+      {joinedMeeting && (
+        <div
+          className="group-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={joinedMeeting.title || 'Live Group Meeting'}
+          onClick={(e) => {
+            e.stopPropagation();
+            setJoinedMeeting(null);
+          }}
+        >
+          <div className="group-meeting-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="group-meeting-modal-head">
+              <div>
+                <strong>
+                  {joinedMeeting.mode === 'voice' ? 'Voice Call' : 'Video Meeting'} ·{' '}
+                  {joinedMeeting.title || selectedGroup?.name || 'Private Group'}
+                </strong>
+                <span>Room: {joinedMeeting.room_slug}</span>
+              </div>
+              <div className="group-meeting-modal-actions">
+                <a
+                  href={buildJitsiMeetingUrl(joinedMeeting.room_slug, joinedMeeting.mode)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="share-chip"
+                >
+                  <ExternalLink size={12} /> Open in new tab
+                </a>
+                {(joinedMeeting.host_id === userId || isSelectedExactOwner) && (
+                  <button
+                    type="button"
+                    className="remove-photo danger"
+                    onClick={() => void handleEndMeeting(joinedMeeting.id)}
+                  >
+                    <PhoneOff size={12} /> End Meeting
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="Leave meeting view"
+                  onClick={() => setJoinedMeeting(null)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <iframe
+              src={buildJitsiMeetingUrl(joinedMeeting.room_slug, joinedMeeting.mode)}
+              title={joinedMeeting.title || 'Jitsi Group Meeting'}
+              allow="camera; microphone; fullscreen; display-capture; autoplay"
+              className="group-meeting-iframe"
+            />
           </div>
         </div>
       )}
