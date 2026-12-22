@@ -105,6 +105,27 @@ type QueuedAttachment = {
   kind: AttachmentKind;
 };
 
+const BANNER_POS_OPTIONS = [
+  { label: 'Top', value: 'center 25%' },
+  { label: 'Center', value: 'center 50%' },
+  { label: 'Bottom', value: 'center 80%' },
+] as const;
+
+type BannerPositionValue = (typeof BANNER_POS_OPTIONS)[number]['value'];
+
+function readGroupBannerPosition(groupId: string): BannerPositionValue {
+  if (!groupId) return 'center 25%';
+  try {
+    const saved = window.localStorage.getItem(`my_year_group_banner_pos:${groupId}`);
+    if (saved === 'center 25%' || saved === 'center 50%' || saved === 'center 80%') {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return 'center 25%';
+}
+
 function formatReplyTime(iso: string): string {
   if (!iso) return '';
   const date = new Date(iso);
@@ -190,6 +211,7 @@ export function GroupsModal({
   // Group profile photo & banner upload state
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingBanner, setUploadingBanner] = useState(false);
+  const [bannerPosition, setBannerPosition] = useState<BannerPositionValue>('center 25%');
 
   // Live meetings state (Prime hosts; all group members can join)
   const [activeMeetings, setActiveMeetings] = useState<GroupMeetingRow[]>([]);
@@ -454,6 +476,7 @@ export function GroupsModal({
       setConfirmBlockUserId('');
       setReportPickerKey('');
       setLightboxState(null);
+      setBannerPosition(readGroupBannerPosition(selectedGroupId));
       setJoinedMeeting(null);
       setComposerMemeOpen(false);
       setComposerAiOpen(false);
@@ -1401,56 +1424,86 @@ export function GroupsModal({
                 <>
                   <div className="group-banner-wrap">
                     {selectedGroupBannerUrl ? (
-                      <img src={selectedGroupBannerUrl} alt={`${selectedGroup.name} cover banner`} className="group-banner-img" />
+                      <img
+                        src={selectedGroupBannerUrl}
+                        alt={`${selectedGroup.name} cover banner`}
+                        className="group-banner-img"
+                        style={{ objectPosition: bannerPosition }}
+                      />
                     ) : (
                       <div className="group-banner-fallback">
                         <span>{categoryLabel(selectedGroup.category)} CIRCLE</span>
                         <strong>{selectedGroup.name}</strong>
                       </div>
                     )}
-                    {isSelectedExactOwner && (
+                    {(selectedGroupBannerUrl || isSelectedExactOwner) && (
                       <div className="group-banner-controls">
-                        {canSetBanner ? (
-                          <>
-                            <label className="upload-button group-banner-btn">
-                              <Camera size={12} />{' '}
-                              {uploadingBanner
-                                ? 'Uploading...'
-                                : selectedGroup.banner_path
-                                  ? 'Change Banner'
-                                  : 'Upload Banner'}
-                              <input
-                                type="file"
-                                accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
-                                disabled={uploadingBanner}
-                                onChange={(e) => {
-                                  const input = e.currentTarget;
-                                  const file = input.files?.[0];
-                                  input.value = '';
-                                  if (file) void handleGroupBannerUpload(file);
-                                }}
-                              />
-                            </label>
-                            {selectedGroup.banner_path && (
+                        {selectedGroupBannerUrl && (
+                          <div className="group-banner-pos-group" role="group" aria-label="Banner photo framing">
+                            {BANNER_POS_OPTIONS.map((opt) => (
                               <button
+                                key={opt.value}
                                 type="button"
-                                className="remove-photo group-banner-btn"
-                                onClick={() => void handleRemoveGroupBanner()}
+                                className={`group-banner-pos-btn ${bannerPosition === opt.value ? 'active' : ''}`}
+                                onClick={() => {
+                                  setBannerPosition(opt.value);
+                                  try {
+                                    window.localStorage.setItem(
+                                      `my_year_group_banner_pos:${selectedGroup.id}`,
+                                      opt.value
+                                    );
+                                  } catch {
+                                    // Ignore storage quota errors.
+                                  }
+                                }}
                               >
-                                <Trash2 size={12} /> Remove Banner
+                                {opt.label}
                               </button>
-                            )}
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            className="prime-lock-badge"
-                            onClick={() => onOpenPlans?.()}
-                            title="Upgrade to Pro or Prime to set a group cover banner"
-                          >
-                            <Lock size={11} /> Cover Banner · Pro / Prime
-                          </button>
+                            ))}
+                          </div>
                         )}
+                        {isSelectedExactOwner &&
+                          (canSetBanner ? (
+                            <>
+                              <label className="upload-button group-banner-btn">
+                                <Camera size={12} />{' '}
+                                {uploadingBanner
+                                  ? 'Uploading...'
+                                  : selectedGroup.banner_path
+                                    ? 'Change Banner'
+                                    : 'Upload Banner'}
+                                <input
+                                  type="file"
+                                  accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                                  disabled={uploadingBanner}
+                                  onChange={(e) => {
+                                    const input = e.currentTarget;
+                                    const file = input.files?.[0];
+                                    input.value = '';
+                                    if (file) void handleGroupBannerUpload(file);
+                                  }}
+                                />
+                              </label>
+                              {selectedGroup.banner_path && (
+                                <button
+                                  type="button"
+                                  className="remove-photo group-banner-btn"
+                                  onClick={() => void handleRemoveGroupBanner()}
+                                >
+                                  <Trash2 size={12} /> Remove Banner
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="prime-lock-badge"
+                              onClick={() => onOpenPlans?.()}
+                              title="Upgrade to Pro or Prime to set a group cover banner"
+                            >
+                              <Lock size={11} /> Cover Banner · Pro / Prime
+                            </button>
+                          ))}
                       </div>
                     )}
                   </div>

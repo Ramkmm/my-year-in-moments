@@ -495,6 +495,10 @@ html,body,main{overflow-x:clip;max-width:100%}
 .group-banner-fallback strong{font:600 20px Manrope,sans-serif;letter-spacing:-.04em}
 .group-banner-controls{position:absolute;right:10px;bottom:10px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .group-banner-btn{background:rgba(250,248,244,.94);color:#211c25;border-color:rgba(255,255,255,.5);padding:6px 10px}
+.group-banner-pos-group{display:inline-flex;border:1px solid rgba(255,255,255,.45);background:rgba(17,16,25,.78);backdrop-filter:blur(4px);border-radius:2px;overflow:hidden}
+.group-banner-pos-btn{border:0;background:transparent;color:#e7e1ee;padding:5px 8px;font-size:10px;font-weight:600;cursor:pointer}
+.group-banner-pos-btn:hover{background:rgba(255,255,255,.12)}
+.group-banner-pos-btn.active{background:#f4f0eb;color:#17141d}
 
 .prime-lock-badge{display:inline-flex;align-items:center;gap:5px;padding:5px 9px;border:1px solid #cbb6e8;background:linear-gradient(90deg,#f5effc,#f9f1e7);color:#4b2e73;font-size:10px;font-weight:700;cursor:pointer;border-radius:2px;white-space:nowrap}
 .prime-lock-badge:hover{border-color:#7c55b5;background:#efe4fa}

@@ -89,9 +89,11 @@ export function PlansModal({
                 enabled: true,
               },
               {
-                label: lim.can_create_groups
-                  ? `Create up to ${lim.max_private_groups} private groups`
-                  : 'Join invited private groups (creating groups locked)',
+                label: !lim.can_create_groups
+                  ? 'Join invited private groups (creating groups locked)'
+                  : lim.max_private_groups < 0
+                    ? 'Create unlimited private groups'
+                    : `Create up to ${lim.max_private_groups} private groups`,
                 enabled: lim.can_create_groups,
               },
               {
