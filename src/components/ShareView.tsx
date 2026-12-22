@@ -1,5 +1,5 @@
 import { useMemo, useState, useEffect } from 'react';
-import { ArrowLeft, CalendarDays, MapPin, Maximize2, Sparkles } from 'lucide-react';
+import { ArrowLeft, CalendarDays, Check, Copy, MapPin, Maximize2, Share2, Sparkles } from 'lucide-react';
 import { fetchPublicShareBySlug, type PublicShareResult } from '../lib/cloudStore';
 import { isSupabaseConfigured } from '../lib/supabase';
 import {
@@ -15,6 +15,7 @@ import {
   resolveChapterAttachments,
   type ResolvedChapterAttachment,
 } from './ChapterAttachments';
+import { BrandLogo } from './BrandLogo';
 import { ChapterLightbox, type LightboxChapterItem } from './ChapterLightbox';
 import { PhotoSurface } from './PhotoSurface';
 
@@ -23,6 +24,68 @@ export function ShareView({ slug, onGoHome }: { slug: string; onGoHome: () => vo
   const [error, setError] = useState('');
   const [result, setResult] = useState<PublicShareResult | null>(null);
   const [lightbox, setLightbox] = useState<{ chapterIndex: number; attachmentIndex: number } | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const publicUrl = typeof window !== 'undefined' ? window.location.href : '';
+  const encodedPublicUrl = encodeURIComponent(publicUrl);
+  const shareTitle =
+    result?.kind === 'yearbook'
+      ? result.story.name
+      : result?.kind === 'chapter'
+        ? result.chapter.title
+        : 'Shared Story';
+  const encodedShareText = encodeURIComponent(`${shareTitle} — Moments 365`);
+
+  const copyPublicUrl = async () => {
+    if (!publicUrl) return;
+    try {
+      await navigator.clipboard.writeText(publicUrl);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      /* clipboard blocked */
+    }
+  };
+
+  const renderSocialShareBar = () => (
+    <div className="share-public-social-bar" aria-label="Share this link">
+      <button type="button" className="share-chip" onClick={() => void copyPublicUrl()}>
+        {copiedLink ? <Check size={12} /> : <Copy size={12} />} {copiedLink ? 'Copied Link' : 'Copy Link'}
+      </button>
+      <a
+        className="share-chip"
+        href={`https://wa.me/?text=${encodedShareText}%20${encodedPublicUrl}`}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        <Share2 size={12} /> WhatsApp
+      </a>
+      <a
+        className="share-chip"
+        href={`https://www.linkedin.com/sharing/share-offsite/?url=${encodedPublicUrl}`}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        LinkedIn
+      </a>
+      <a
+        className="share-chip"
+        href={`https://twitter.com/intent/tweet?text=${encodedShareText}&url=${encodedPublicUrl}`}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        X
+      </a>
+      <a
+        className="share-chip"
+        href={`https://www.facebook.com/sharer/sharer.php?u=${encodedPublicUrl}`}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        Facebook
+      </a>
+    </div>
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -210,13 +273,10 @@ export function ShareView({ slug, onGoHome }: { slug: string; onGoHome: () => vo
             onGoHome();
           }}
         >
-          <span className="brand-mark">
-            <Sparkles size={14} />
-          </span>{' '}
-          the yearbook <span className="brand-period">·</span>
+          <BrandLogo size={24} />
         </a>
         <button type="button" className="edit-link" onClick={onGoHome}>
-          <ArrowLeft size={14} /> Back to My Year in Moments
+          <ArrowLeft size={14} /> Back to Moments 365
         </button>
       </nav>
 
@@ -236,7 +296,7 @@ export function ShareView({ slug, onGoHome }: { slug: string; onGoHome: () => vo
             <h3>Nothing shared at this link</h3>
             <p>This yearbook or chapter may be private or no longer available.</p>
             <button type="button" className="button button-light" onClick={onGoHome}>
-              Explore My Year in Moments
+              Explore Moments 365
             </button>
           </div>
         )}
@@ -249,6 +309,7 @@ export function ShareView({ slug, onGoHome }: { slug: string; onGoHome: () => vo
               </div>
               <h1>{result.story.name}</h1>
               {result.story.tagline && <p className="hero-deck">{result.story.tagline}</p>}
+              {renderSocialShareBar()}
               {result.story.coverPhotoPath && result.signedUrls[result.story.coverPhotoPath] && (
                 <PhotoSurface
                   src={result.signedUrls[result.story.coverPhotoPath]}
@@ -332,6 +393,7 @@ export function ShareView({ slug, onGoHome }: { slug: string; onGoHome: () => vo
                 <Maximize2 size={12} /> Enlarge view
               </button>
             </div>
+            {renderSocialShareBar()}
             {renderPrimaryMedia(
               singleChapterAttachments[0],
               result.chapter.title,

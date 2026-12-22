@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
 import { Lock, Mail, Sparkles, User, X } from 'lucide-react';
 import { requireSupabase } from '../lib/supabase';
+import { BrandLogo } from './BrandLogo';
 
 export function AuthModal({
   initialMode,
@@ -54,7 +55,7 @@ export function AuthModal({
           password,
         });
         if (signInErr) throw signInErr;
-        onSuccess('Signed in to your yearbook.');
+        onSuccess('Signed in to Moments 365.');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed. Please try again.');
@@ -83,10 +84,13 @@ export function AuthModal({
       >
         <div className="modal-head">
           <div>
+            <div className="auth-brand-row">
+              <BrandLogo size={24} />
+            </div>
             <div className="eyebrow">
               <Sparkles size={12} /> {mode === 'login' ? 'WELCOME BACK' : 'CREATE YOUR ORBIT'}
             </div>
-            <h2>{mode === 'login' ? 'Log in to your yearbook.' : 'Sign up for free.'}</h2>
+            <h2>{mode === 'login' ? 'Log in to Moments 365.' : 'Sign up for free.'}</h2>
           </div>
           <button type="button" className="icon-button" onClick={onClose} aria-label="Close auth dialog">
             <X size={17} />

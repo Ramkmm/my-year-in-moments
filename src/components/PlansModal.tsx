@@ -7,7 +7,7 @@ export function PlansModal({
   planLimits,
   onClose,
 }: {
-  profile: ProfileRow;
+  profile: ProfileRow | null;
   planLimits: Record<PlanTier, PlanLimitRow>;
   onClose: () => void;
 }) {
@@ -36,11 +36,14 @@ export function PlansModal({
     },
   ];
 
-  const currentLimit = planLimits[profile.plan];
-  const usagePct = Math.min(
-    100,
-    Math.round((profile.storage_used_bytes / Math.max(1, currentLimit.storage_limit_bytes)) * 100)
-  );
+  const activeTier = profile?.plan ?? 'free';
+  const currentLimit = planLimits[activeTier];
+  const usagePct = profile
+    ? Math.min(
+        100,
+        Math.round((profile.storage_used_bytes / Math.max(1, currentLimit.storage_limit_bytes)) * 100)
+      )
+    : 0;
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Plans and storage" onClick={onClose}>
@@ -63,25 +66,34 @@ export function PlansModal({
           </button>
         </div>
 
-        <div className="plans-current-strip">
-          <div>
-            <strong>
-              Current plan: {profile.plan.toUpperCase()} (₹{currentLimit.yearly_price_inr} / yr)
-            </strong>
-            <span>
-              Storage used: {formatBytes(profile.storage_used_bytes)} of{' '}
-              {formatBytes(currentLimit.storage_limit_bytes)} ({usagePct}%)
-            </span>
+        {profile ? (
+          <div className="plans-current-strip">
+            <div>
+              <strong>
+                Current plan: {profile.plan.toUpperCase()} (₹{currentLimit.yearly_price_inr} / yr)
+              </strong>
+              <span>
+                Storage used: {formatBytes(profile.storage_used_bytes)} of{' '}
+                {formatBytes(currentLimit.storage_limit_bytes)} ({usagePct}%)
+              </span>
+            </div>
+            <div className="plans-usage-track" aria-hidden="true">
+              <div className="plans-usage-fill" style={{ width: `${usagePct}%` }} />
+            </div>
           </div>
-          <div className="plans-usage-track" aria-hidden="true">
-            <div className="plans-usage-fill" style={{ width: `${usagePct}%` }} />
+        ) : (
+          <div className="plans-current-strip">
+            <div>
+              <strong>Start free, upgrade anytime as your memories grow.</strong>
+              <span>Compare annual storage &amp; Private Circle features below.</span>
+            </div>
           </div>
-        </div>
+        )}
 
         <div className="plans-grid">
           {tiers.map(({ tier, title, subtitle, badge }) => {
             const lim = planLimits[tier];
-            const isCurrent = profile.plan === tier;
+            const isCurrent = Boolean(profile && profile.plan === tier);
 
             const featureRows: { label: string; enabled: boolean }[] = [
               {

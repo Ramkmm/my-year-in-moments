@@ -58,6 +58,45 @@ export interface PlanLimitRow {
   can_use_ai_suggestions: boolean;
 }
 
+export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
+  free: {
+    tier: 'free',
+    storage_limit_bytes: 50 * 1024 * 1024,
+    max_private_groups: 0,
+    can_create_groups: false,
+    monthly_price_inr: 0,
+    yearly_price_inr: 0,
+    can_set_group_banner: false,
+    can_host_group_meetings: false,
+    can_use_group_memes: false,
+    can_use_ai_suggestions: false,
+  },
+  pro: {
+    tier: 'pro',
+    storage_limit_bytes: 1024 * 1024 * 1024,
+    max_private_groups: 5,
+    can_create_groups: true,
+    monthly_price_inr: 39,
+    yearly_price_inr: 365,
+    can_set_group_banner: true,
+    can_host_group_meetings: false,
+    can_use_group_memes: false,
+    can_use_ai_suggestions: false,
+  },
+  prime: {
+    tier: 'prime',
+    storage_limit_bytes: 10 * 1024 * 1024 * 1024,
+    max_private_groups: 25,
+    can_create_groups: true,
+    monthly_price_inr: 79,
+    yearly_price_inr: 749,
+    can_set_group_banner: true,
+    can_host_group_meetings: true,
+    can_use_group_memes: true,
+    can_use_ai_suggestions: true,
+  },
+};
+
 export interface OtherOccasion {
   label: string;
   date: string;

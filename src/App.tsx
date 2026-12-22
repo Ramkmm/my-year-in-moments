@@ -39,12 +39,14 @@ import {
   Zap,
 } from 'lucide-react';
 import { AuthModal } from './components/AuthModal';
+import { BrandLogo } from './components/BrandLogo';
 import {
   AttachmentFileCard,
   ChapterAttachmentsStrip,
   resolveChapterAttachments,
 } from './components/ChapterAttachments';
 import { ChapterLightbox, type LightboxChapterItem } from './components/ChapterLightbox';
+import { DemoTourModal } from './components/DemoTourModal';
 import { GroupsModal } from './components/GroupsModal';
 import { EditorThumb, GalleryThumb, PhotoSurface } from './components/PhotoSurface';
 import { PlansModal } from './components/PlansModal';
@@ -87,6 +89,7 @@ import {
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
   CHAPTER_ATTACHMENT_ACCEPT,
+  DEFAULT_PLAN_LIMITS,
   EVENT_CATEGORIES,
   MAX_CHAPTER_ATTACHMENT_BYTES,
   MOMENT_SCOPES,
@@ -326,6 +329,7 @@ function MainApp({
   const momentToGroupRef = useRef<Map<string, string>>(new Map());
   const [profileOpen, setProfileOpen] = useState<boolean>(false);
   const [plansOpen, setPlansOpen] = useState<boolean>(false);
+  const [demoTourOpen, setDemoTourOpen] = useState<boolean>(false);
   const [avatarSignedUrl, setAvatarSignedUrl] = useState<string>('');
   const [newYearbookOpen, setNewYearbookOpen] = useState<boolean>(false);
   const [newYbTitle, setNewYbTitle] = useState<string>('');
@@ -1019,14 +1023,14 @@ function MainApp({
     <main className="min-h-screen overflow-hidden">
       <nav className="site-nav page-pad" aria-label="Main navigation">
         <a className="brand" href="#home">
-          <span className="brand-mark">
-            <Sparkles size={14} />
-          </span>{' '}
-          the yearbook <span className="brand-period">·</span>
+          <BrandLogo size={26} />
         </a>
         <div className="nav-links">
           <a href="#moments">the moments</a>
           <a href="#story">your story</a>
+          <button onClick={() => setDemoTourOpen(true)} className="edit-link nav-subtle-action" type="button">
+            <Play size={13} /> Watch demo
+          </button>
           {!isDemo && (
             <button onClick={previewDemoJournal} className="edit-link nav-subtle-action" type="button">
               <RotateCcw size={13} /> View demo
@@ -1079,6 +1083,9 @@ function MainApp({
         </div>
 
         <div className="nav-mobile-actions">
+          <button type="button" className="mobile-edit-pill" onClick={() => setDemoTourOpen(true)}>
+            <Play size={11} /> Demo
+          </button>
           {isSupabaseConfigured && authReady && !authUser && (
             <button type="button" className="mobile-edit-pill" onClick={() => setAuthModalMode('login')}>
               <LogIn size={12} /> Log in
@@ -1931,10 +1938,7 @@ function MainApp({
 
       <footer className="footer page-pad">
         <a className="brand" href="#home">
-          <span className="brand-mark">
-            <Sparkles size={13} />
-          </span>{' '}
-          the yearbook
+          <BrandLogo size={22} />
         </a>
         <span>MADE OF THE MOMENTS YOU KEEP.</span>
         <button type="button" onClick={() => openEditor(false)}>
@@ -2021,10 +2025,20 @@ function MainApp({
       </AnimatePresence>
 
       <AnimatePresence>
-        {plansOpen && authUser && profile && planLimits && (
+        {demoTourOpen && (
+          <DemoTourModal
+            planLimits={planLimits ?? DEFAULT_PLAN_LIMITS}
+            onComparePlans={() => setPlansOpen(true)}
+            onClose={() => setDemoTourOpen(false)}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {plansOpen && (
           <PlansModal
             profile={profile}
-            planLimits={planLimits}
+            planLimits={planLimits ?? DEFAULT_PLAN_LIMITS}
             onClose={() => setPlansOpen(false)}
           />
         )}

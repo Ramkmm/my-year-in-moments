@@ -67,12 +67,18 @@ import {
 } from '../lib/cloudStore';
 import {
   MEME_TEMPLATES,
+  GROUP_EMOJIS,
+  STICKER_BADGES,
   encodeMemeReply,
+  encodeStickerReply,
   generateAiSuggestions,
   getMemeTemplateById,
   parseMemeReply,
+  parseStickerReply,
   renderMemeCardToPngFile,
+  renderStickerCardToPngFile,
   type AiSuggestionDraft,
+  type StickerBadge,
 } from '../lib/groupPrimeHelpers';
 import {
   GROUP_CATEGORIES,
@@ -105,25 +111,54 @@ type QueuedAttachment = {
   kind: AttachmentKind;
 };
 
-const BANNER_POS_OPTIONS = [
-  { label: 'Top', value: 'center 25%' },
-  { label: 'Center', value: 'center 50%' },
-  { label: 'Bottom', value: 'center 80%' },
-] as const;
-
-type BannerPositionValue = (typeof BANNER_POS_OPTIONS)[number]['value'];
-
-function readGroupBannerPosition(groupId: string): BannerPositionValue {
-  if (!groupId) return 'center 25%';
+function readGroupBannerPositionPct(groupId: string): number {
+  if (!groupId) return 25;
   try {
     const saved = window.localStorage.getItem(`my_year_group_banner_pos:${groupId}`);
-    if (saved === 'center 25%' || saved === 'center 50%' || saved === 'center 80%') {
-      return saved;
+    if (!saved) return 25;
+    const match = /(\d+(?:\.\d+)?)%/.exec(saved);
+    if (match) {
+      return Math.max(0, Math.min(100, Math.round(Number(match[1]))));
     }
   } catch {
     // Ignore storage errors.
   }
-  return 'center 25%';
+  return 25;
+}
+
+function saveGroupBannerPositionPct(groupId: string, pct: number): void {
+  if (!groupId) return;
+  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+  try {
+    window.localStorage.setItem(`my_year_group_banner_pos:${groupId}`, `center ${clamped}%`);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function insertTextAtCursor(
+  el: HTMLInputElement | HTMLTextAreaElement | null,
+  currentValue: string,
+  textToInsert: string,
+  applyValue: (next: string) => void
+): void {
+  if (!el) {
+    applyValue(`${currentValue}${textToInsert}`);
+    return;
+  }
+  const start = el.selectionStart ?? currentValue.length;
+  const end = el.selectionEnd ?? start;
+  const next = `${currentValue.slice(0, start)}${textToInsert}${currentValue.slice(end)}`;
+  applyValue(next);
+  const nextCaret = start + textToInsert.length;
+  window.requestAnimationFrame(() => {
+    el.focus();
+    try {
+      el.setSelectionRange(nextCaret, nextCaret);
+    } catch {
+      // Some input types do not support selection range.
+    }
+  });
 }
 
 function formatReplyTime(iso: string): string {
@@ -211,7 +246,16 @@ export function GroupsModal({
   // Group profile photo & banner upload state
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [uploadingBanner, setUploadingBanner] = useState(false);
-  const [bannerPosition, setBannerPosition] = useState<BannerPositionValue>('center 25%');
+  const [bannerPosPct, setBannerPosPct] = useState<number>(25);
+  const [bannerDragging, setBannerDragging] = useState(false);
+  const [bannerLightboxOpen, setBannerLightboxOpen] = useState(false);
+  const bannerDragRef = useRef<{
+    active: boolean;
+    startY: number;
+    startPct: number;
+    moved: boolean;
+    height: number;
+  }>({ active: false, startY: 0, startPct: 25, moved: false, height: 150 });
 
   // Live meetings state (Prime hosts; all group members can join)
   const [activeMeetings, setActiveMeetings] = useState<GroupMeetingRow[]>([]);
@@ -219,23 +263,25 @@ export function GroupsModal({
   const [endingMeetingId, setEndingMeetingId] = useState<string>('');
   const [joinedMeeting, setJoinedMeeting] = useState<GroupMeetingRow | null>(null);
 
-  // Prime Composer Meme & AI state
-  const [composerMemeOpen, setComposerMemeOpen] = useState(false);
+  // Composer interactive tools (Meme, Emoji, Sticker, AI)
+  const [composerToolTab, setComposerToolTab] = useState<'' | 'meme' | 'emoji' | 'sticker' | 'ai'>('');
   const [memeTemplateId, setMemeTemplateId] = useState(MEME_TEMPLATES[0].id);
   const [memeTopText, setMemeTopText] = useState(MEME_TEMPLATES[0].defaultTop);
   const [memeBottomText, setMemeBottomText] = useState(MEME_TEMPLATES[0].defaultBottom);
   const [generatingMemePng, setGeneratingMemePng] = useState(false);
+  const [generatingStickerId, setGeneratingStickerId] = useState('');
 
-  const [composerAiOpen, setComposerAiOpen] = useState(false);
   const [aiKeywords, setAiKeywords] = useState('');
   const [composerAiDrafts, setComposerAiDrafts] = useState<AiSuggestionDraft[]>([]);
 
-  // Prime Reply Meme & AI state
-  const [replyMemeMomentId, setReplyMemeMomentId] = useState('');
+  // Reply interactive tools (Emoji, Sticker, Meme, AI)
+  const [replyToolState, setReplyToolState] = useState<{
+    momentId: string;
+    tab: 'emoji' | 'sticker' | 'meme' | 'ai';
+  } | null>(null);
   const [replyMemeTemplateId, setReplyMemeTemplateId] = useState(MEME_TEMPLATES[0].id);
   const [replyMemeTop, setReplyMemeTop] = useState(MEME_TEMPLATES[0].defaultTop);
   const [replyMemeBottom, setReplyMemeBottom] = useState(MEME_TEMPLATES[0].defaultBottom);
-  const [replyAiMomentId, setReplyAiMomentId] = useState('');
   const [replyAiDrafts, setReplyAiDrafts] = useState<AiSuggestionDraft[]>([]);
 
   // Group Moment composer state (multi-attachment)
@@ -247,6 +293,8 @@ export function GroupsModal({
   const [momentAttachments, setMomentAttachments] = useState<QueuedAttachment[]>([]);
   const attachmentsRef = useRef<QueuedAttachment[]>([]);
   const composerTitleRef = useRef<HTMLInputElement | null>(null);
+  const composerStoryRef = useRef<HTMLTextAreaElement | null>(null);
+  const replyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const [postingMoment, setPostingMoment] = useState(false);
 
   // Replies state
@@ -476,14 +524,25 @@ export function GroupsModal({
       setConfirmBlockUserId('');
       setReportPickerKey('');
       setLightboxState(null);
-      setBannerPosition(readGroupBannerPosition(selectedGroupId));
+      setBannerLightboxOpen(false);
+      setBannerPosPct(readGroupBannerPositionPct(selectedGroupId));
       setJoinedMeeting(null);
-      setComposerMemeOpen(false);
-      setComposerAiOpen(false);
-      setReplyMemeMomentId('');
-      setReplyAiMomentId('');
+      setComposerToolTab('');
+      setReplyToolState(null);
     }
   }, [selectedGroupId]);
+
+  useEffect(() => {
+    if (!bannerLightboxOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setBannerLightboxOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [bannerLightboxOpen]);
 
   // Refresh the currently open group's feed in place when Realtime delivers activity from another user.
   useEffect(() => {
@@ -725,12 +784,34 @@ export function GroupsModal({
       if (!momentTitle.trim()) {
         setMomentTitle(memeTopText.trim() || getMemeTemplateById(memeTemplateId).name);
       }
-      setComposerMemeOpen(false);
+      setComposerToolTab('');
       setNotice('Attached meme card PNG to your moment.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not render meme card.');
     } finally {
       setGeneratingMemePng(false);
+    }
+  };
+
+  const handleAttachStickerPng = async (sticker: StickerBadge) => {
+    setError('');
+    setGeneratingStickerId(sticker.id);
+    try {
+      const file = await renderStickerCardToPngFile(sticker);
+      const previewUrl = URL.createObjectURL(file);
+      setMomentAttachments((prev) => [
+        ...prev,
+        { id: crypto.randomUUID(), file, previewUrl, kind: 'image' },
+      ]);
+      if (!momentTitle.trim()) {
+        setMomentTitle(`${sticker.emoji} ${sticker.label}`);
+      }
+      setComposerToolTab('');
+      setNotice(`Attached "${sticker.label}" sticker card.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not render sticker card.');
+    } finally {
+      setGeneratingStickerId('');
     }
   };
 
@@ -741,7 +822,22 @@ export function GroupsModal({
     try {
       const payload = encodeMemeReply(replyMemeTemplateId, replyMemeTop, replyMemeBottom);
       await createGroupMomentReply(userId, momentId, payload);
-      setReplyMemeMomentId('');
+      setReplyToolState(null);
+      await loadDetails(selectedGroup.id, isSelectedExactOwner);
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setPostingReplyId('');
+    }
+  };
+
+  const handleSendStickerReply = async (momentId: string, stickerId: string) => {
+    if (!selectedGroup) return;
+    setError('');
+    setPostingReplyId(momentId);
+    try {
+      await createGroupMomentReply(userId, momentId, encodeStickerReply(stickerId));
+      setReplyToolState(null);
       await loadDetails(selectedGroup.id, isSelectedExactOwner);
     } catch (err) {
       setError(formatCloudError(err, 'group'));
@@ -752,9 +848,9 @@ export function GroupsModal({
 
   const openComposerAiSuggestions = () => {
     if (!selectedGroup || !planLimit.can_use_ai_suggestions) return;
-    const nextOpen = !composerAiOpen;
-    setComposerAiOpen(nextOpen);
-    if (nextOpen) {
+    const nextTab = composerToolTab === 'ai' ? '' : 'ai';
+    setComposerToolTab(nextTab);
+    if (nextTab === 'ai') {
       setComposerAiDrafts(
         generateAiSuggestions({
           context: 'moment',
@@ -782,12 +878,11 @@ export function GroupsModal({
 
   const openReplyAiSuggestions = (momentId: string, momentTitleVal: string, momentStoryVal: string) => {
     if (!selectedGroup || !planLimit.can_use_ai_suggestions) return;
-    if (replyAiMomentId === momentId) {
-      setReplyAiMomentId('');
+    if (replyToolState?.momentId === momentId && replyToolState.tab === 'ai') {
+      setReplyToolState(null);
       return;
     }
-    setReplyAiMomentId(momentId);
-    setReplyMemeMomentId('');
+    setReplyToolState({ momentId, tab: 'ai' });
     setReplyAiDrafts(
       generateAiSuggestions({
         context: 'reply',
@@ -1422,14 +1517,65 @@ export function GroupsModal({
                 </div>
               ) : (
                 <>
-                  <div className="group-banner-wrap">
+                  <div
+                    className={`group-banner-wrap ${selectedGroupBannerUrl ? 'is-draggable' : ''} ${
+                      bannerDragging ? 'is-dragging' : ''
+                    }`}
+                    onPointerDown={(e) => {
+                      if (!selectedGroupBannerUrl) return;
+                      if ((e.target as HTMLElement).closest('.group-banner-controls')) return;
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      bannerDragRef.current = {
+                        active: true,
+                        startY: e.clientY,
+                        startPct: bannerPosPct,
+                        moved: false,
+                        height: e.currentTarget.getBoundingClientRect().height || 142,
+                      };
+                      setBannerDragging(true);
+                    }}
+                    onPointerMove={(e) => {
+                      if (!bannerDragRef.current.active) return;
+                      const deltaY = e.clientY - bannerDragRef.current.startY;
+                      if (Math.abs(deltaY) > 4) {
+                        bannerDragRef.current.moved = true;
+                      }
+                      const pctDelta = (deltaY / bannerDragRef.current.height) * 100;
+                      const nextPct = Math.max(0, Math.min(100, Math.round(bannerDragRef.current.startPct - pctDelta)));
+                      setBannerPosPct(nextPct);
+                    }}
+                    onPointerUp={(e) => {
+                      if (!bannerDragRef.current.active) return;
+                      try {
+                        e.currentTarget.releasePointerCapture(e.pointerId);
+                      } catch {
+                        // Ignore if not captured.
+                      }
+                      const wasMoved = bannerDragRef.current.moved;
+                      bannerDragRef.current.active = false;
+                      setBannerDragging(false);
+                      if (wasMoved) {
+                        saveGroupBannerPositionPct(selectedGroup.id, bannerPosPct);
+                      } else if (selectedGroupBannerUrl) {
+                        setBannerLightboxOpen(true);
+                      }
+                    }}
+                    onPointerCancel={() => {
+                      bannerDragRef.current.active = false;
+                      setBannerDragging(false);
+                    }}
+                  >
                     {selectedGroupBannerUrl ? (
-                      <img
-                        src={selectedGroupBannerUrl}
-                        alt={`${selectedGroup.name} cover banner`}
-                        className="group-banner-img"
-                        style={{ objectPosition: bannerPosition }}
-                      />
+                      <>
+                        <img
+                          src={selectedGroupBannerUrl}
+                          alt={`${selectedGroup.name} cover banner`}
+                          className="group-banner-img"
+                          draggable={false}
+                          style={{ objectPosition: `center ${bannerPosPct}%` }}
+                        />
+                        <span className="group-banner-drag-hint">Drag vertically to frame · Click to enlarge</span>
+                      </>
                     ) : (
                       <div className="group-banner-fallback">
                         <span>{categoryLabel(selectedGroup.category)} CIRCLE</span>
@@ -1439,28 +1585,31 @@ export function GroupsModal({
                     {(selectedGroupBannerUrl || isSelectedExactOwner) && (
                       <div className="group-banner-controls">
                         {selectedGroupBannerUrl && (
-                          <div className="group-banner-pos-group" role="group" aria-label="Banner photo framing">
-                            {BANNER_POS_OPTIONS.map((opt) => (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                className={`group-banner-pos-btn ${bannerPosition === opt.value ? 'active' : ''}`}
-                                onClick={() => {
-                                  setBannerPosition(opt.value);
-                                  try {
-                                    window.localStorage.setItem(
-                                      `my_year_group_banner_pos:${selectedGroup.id}`,
-                                      opt.value
-                                    );
-                                  } catch {
-                                    // Ignore storage quota errors.
-                                  }
+                          <>
+                            <label className="group-banner-slider-wrap" title="Adjust vertical banner framing">
+                              <span>{bannerPosPct}%</span>
+                              <input
+                                type="range"
+                                min={0}
+                                max={100}
+                                aria-label="Banner vertical position"
+                                value={bannerPosPct}
+                                onChange={(e) => {
+                                  const next = Number(e.target.value);
+                                  setBannerPosPct(next);
+                                  saveGroupBannerPositionPct(selectedGroup.id, next);
                                 }}
-                              >
-                                {opt.label}
-                              </button>
-                            ))}
-                          </div>
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="remove-photo group-banner-btn"
+                              aria-label="Enlarge group banner"
+                              onClick={() => setBannerLightboxOpen(true)}
+                            >
+                              <Maximize2 size={12} /> Enlarge
+                            </button>
+                          </>
                         )}
                         {isSelectedExactOwner &&
                           (canSetBanner ? (
@@ -1728,6 +1877,7 @@ export function GroupsModal({
                       />
                     </div>
                     <textarea
+                      ref={composerStoryRef}
                       rows={2}
                       placeholder="Write a shared memory for this group..."
                       value={momentStory}
@@ -1737,29 +1887,42 @@ export function GroupsModal({
                       {canUseMemes ? (
                         <button
                           type="button"
-                          className={`share-chip ${composerMemeOpen ? 'active' : ''}`}
-                          onClick={() => {
-                            setComposerMemeOpen((v) => !v);
-                            setComposerAiOpen(false);
-                          }}
+                          className={`share-chip ${composerToolTab === 'meme' ? 'active' : ''}`}
+                          onClick={() => setComposerToolTab((t) => (t === 'meme' ? '' : 'meme'))}
                         >
-                          <Smile size={12} /> Meme / Celebration Card
+                          <Smile size={12} /> Meme Card
                         </button>
                       ) : (
                         <button
                           type="button"
                           className="prime-lock-badge"
                           onClick={() => onOpenPlans?.()}
-                          title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) for Meme & Celebration Cards`}
+                          title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) for Meme Cards`}
                         >
                           <Smile size={12} /> Meme Card <Crown size={11} /> PRIME · ₹{primeYearlyPriceInr}/yr
                         </button>
                       )}
 
+                      <button
+                        type="button"
+                        className={`share-chip ${composerToolTab === 'emoji' ? 'active' : ''}`}
+                        onClick={() => setComposerToolTab((t) => (t === 'emoji' ? '' : 'emoji'))}
+                      >
+                        🎉 Emoji
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`share-chip ${composerToolTab === 'sticker' ? 'active' : ''}`}
+                        onClick={() => setComposerToolTab((t) => (t === 'sticker' ? '' : 'sticker'))}
+                      >
+                        <Sparkles size={12} /> Stickers
+                      </button>
+
                       {canUseAi ? (
                         <button
                           type="button"
-                          className={`share-chip ${composerAiOpen ? 'active' : ''}`}
+                          className={`share-chip ${composerToolTab === 'ai' ? 'active' : ''}`}
                           onClick={openComposerAiSuggestions}
                         >
                           <Wand2 size={12} /> AI Suggest
@@ -1776,11 +1939,62 @@ export function GroupsModal({
                       )}
                     </div>
 
-                    {canUseMemes && composerMemeOpen && (
+                    {composerToolTab === 'emoji' && (
+                      <div className="prime-tool-drawer">
+                        <div className="prime-tool-head">
+                          <strong>Insert Emoji into Story</strong>
+                          <button type="button" className="remove-photo" onClick={() => setComposerToolTab('')}>
+                            Close
+                          </button>
+                        </div>
+                        <div className="emoji-picker-grid">
+                          {GROUP_EMOJIS.map((em) => (
+                            <button
+                              key={em}
+                              type="button"
+                              className="emoji-picker-btn"
+                              onClick={() =>
+                                insertTextAtCursor(composerStoryRef.current, momentStory, em, setMomentStory)
+                              }
+                            >
+                              {em}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {composerToolTab === 'sticker' && (
+                      <div className="prime-tool-drawer">
+                        <div className="prime-tool-head">
+                          <strong>Attach a Celebration Sticker Card</strong>
+                          <button type="button" className="remove-photo" onClick={() => setComposerToolTab('')}>
+                            Close
+                          </button>
+                        </div>
+                        <div className="sticker-picker-grid">
+                          {STICKER_BADGES.map((st) => (
+                            <button
+                              key={st.id}
+                              type="button"
+                              className="sticker-picker-card"
+                              style={{ background: `linear-gradient(135deg, ${st.bgStart}, ${st.bgEnd})` }}
+                              disabled={generatingStickerId === st.id}
+                              onClick={() => void handleAttachStickerPng(st)}
+                            >
+                              <span className="sticker-picker-emoji">{st.emoji}</span>
+                              <strong>{st.label}</strong>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {canUseMemes && composerToolTab === 'meme' && (
                       <div className="prime-tool-drawer">
                         <div className="prime-tool-head">
                           <strong>Meme &amp; Celebration Card Generator</strong>
-                          <button type="button" className="remove-photo" onClick={() => setComposerMemeOpen(false)}>
+                          <button type="button" className="remove-photo" onClick={() => setComposerToolTab('')}>
                             Close
                           </button>
                         </div>
@@ -1842,11 +2056,11 @@ export function GroupsModal({
                       </div>
                     )}
 
-                    {canUseAi && composerAiOpen && (
+                    {canUseAi && composerToolTab === 'ai' && (
                       <div className="prime-tool-drawer">
                         <div className="prime-tool-head">
                           <strong>AI Caption &amp; Wish Suggestions</strong>
-                          <button type="button" className="remove-photo" onClick={() => setComposerAiOpen(false)}>
+                          <button type="button" className="remove-photo" onClick={() => setComposerToolTab('')}>
                             Close
                           </button>
                         </div>
@@ -1872,7 +2086,7 @@ export function GroupsModal({
                                   onClick={() => {
                                     setMomentTitle(draft.title);
                                     setMomentStory(draft.body);
-                                    setComposerAiOpen(false);
+                                    setComposerToolTab('');
                                     setNotice('Inserted AI draft into your moment composer.');
                                   }}
                                 >
@@ -2372,6 +2586,23 @@ export function GroupsModal({
                                           )}
                                         </div>
                                         {(() => {
+                                          const parsedSticker = parseStickerReply(rep.body);
+                                          if (parsedSticker) {
+                                            return (
+                                              <div
+                                                className="styled-sticker-card"
+                                                style={{
+                                                  background: `linear-gradient(135deg, ${parsedSticker.bgStart}, ${parsedSticker.bgEnd})`,
+                                                }}
+                                              >
+                                                <span className="sticker-picker-emoji">{parsedSticker.emoji}</span>
+                                                <div>
+                                                  <strong>{parsedSticker.label}</strong>
+                                                  <span style={{ color: parsedSticker.accent }}>MOMENTS 365 STICKER</span>
+                                                </div>
+                                              </div>
+                                            );
+                                          }
                                           const parsedMeme = parseMemeReply(rep.body);
                                           if (!parsedMeme) {
                                             return <p>{rep.body}</p>;
@@ -2445,6 +2676,9 @@ export function GroupsModal({
                                 onSubmit={(e) => void handleSendReply(e, moment.id)}
                               >
                                 <input
+                                  ref={(el) => {
+                                    replyInputRefs.current[moment.id] = el;
+                                  }}
                                   type="text"
                                   placeholder="Write a reply..."
                                   value={replyDrafts[moment.id] ?? ''}
@@ -2452,15 +2686,58 @@ export function GroupsModal({
                                     setReplyDrafts((prev) => ({ ...prev, [moment.id]: e.target.value }))
                                   }
                                 />
+                                <button
+                                  type="button"
+                                  className={`share-chip ${
+                                    replyToolState?.momentId === moment.id && replyToolState.tab === 'emoji'
+                                      ? 'active'
+                                      : ''
+                                  }`}
+                                  title="Insert Emoji"
+                                  onClick={() =>
+                                    setReplyToolState((prev) =>
+                                      prev?.momentId === moment.id && prev.tab === 'emoji'
+                                        ? null
+                                        : { momentId: moment.id, tab: 'emoji' }
+                                    )
+                                  }
+                                >
+                                  🎉
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`share-chip ${
+                                    replyToolState?.momentId === moment.id && replyToolState.tab === 'sticker'
+                                      ? 'active'
+                                      : ''
+                                  }`}
+                                  title="Send Sticker Badge"
+                                  onClick={() =>
+                                    setReplyToolState((prev) =>
+                                      prev?.momentId === moment.id && prev.tab === 'sticker'
+                                        ? null
+                                        : { momentId: moment.id, tab: 'sticker' }
+                                    )
+                                  }
+                                >
+                                  <Sparkles size={11} /> Sticker
+                                </button>
                                 {canUseMemes ? (
                                   <button
                                     type="button"
-                                    className="share-chip"
+                                    className={`share-chip ${
+                                      replyToolState?.momentId === moment.id && replyToolState.tab === 'meme'
+                                        ? 'active'
+                                        : ''
+                                    }`}
                                     title="Send a Meme or Celebration Card"
-                                    onClick={() => {
-                                      setReplyMemeMomentId((prev) => (prev === moment.id ? '' : moment.id));
-                                      setReplyAiMomentId('');
-                                    }}
+                                    onClick={() =>
+                                      setReplyToolState((prev) =>
+                                        prev?.momentId === moment.id && prev.tab === 'meme'
+                                          ? null
+                                          : { momentId: moment.id, tab: 'meme' }
+                                      )
+                                    }
                                   >
                                     <Smile size={11} /> Meme
                                   </button>
@@ -2477,7 +2754,11 @@ export function GroupsModal({
                                 {canUseAi ? (
                                   <button
                                     type="button"
-                                    className="share-chip"
+                                    className={`share-chip ${
+                                      replyToolState?.momentId === moment.id && replyToolState.tab === 'ai'
+                                        ? 'active'
+                                        : ''
+                                    }`}
                                     title="AI Reply Suggestions"
                                     onClick={() => openReplyAiSuggestions(moment.id, moment.title, moment.story)}
                                   >
@@ -2502,7 +2783,53 @@ export function GroupsModal({
                                 </button>
                               </form>
 
-                              {canUseMemes && replyMemeMomentId === moment.id && (
+                              {replyToolState?.momentId === moment.id && replyToolState.tab === 'emoji' && (
+                                <div className="prime-tool-drawer prime-reply-drawer">
+                                  <div className="emoji-picker-grid">
+                                    {GROUP_EMOJIS.map((em) => (
+                                      <button
+                                        key={em}
+                                        type="button"
+                                        className="emoji-picker-btn"
+                                        onClick={() =>
+                                          insertTextAtCursor(
+                                            replyInputRefs.current[moment.id] ?? null,
+                                            replyDrafts[moment.id] ?? '',
+                                            em,
+                                            (next) => setReplyDrafts((prev) => ({ ...prev, [moment.id]: next }))
+                                          )
+                                        }
+                                      >
+                                        {em}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {replyToolState?.momentId === moment.id && replyToolState.tab === 'sticker' && (
+                                <div className="prime-tool-drawer prime-reply-drawer">
+                                  <div className="sticker-picker-grid">
+                                    {STICKER_BADGES.map((st) => (
+                                      <button
+                                        key={st.id}
+                                        type="button"
+                                        className="sticker-picker-card"
+                                        style={{ background: `linear-gradient(135deg, ${st.bgStart}, ${st.bgEnd})` }}
+                                        disabled={postingReplyId === moment.id}
+                                        onClick={() => void handleSendStickerReply(moment.id, st.id)}
+                                      >
+                                        <span className="sticker-picker-emoji">{st.emoji}</span>
+                                        <strong>{st.label}</strong>
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+
+                              {canUseMemes &&
+                                replyToolState?.momentId === moment.id &&
+                                replyToolState.tab === 'meme' && (
                                 <div className="prime-tool-drawer prime-reply-drawer">
                                   <div className="meme-template-pills">
                                     {MEME_TEMPLATES.map((tpl) => (
@@ -2546,7 +2873,7 @@ export function GroupsModal({
                                     <button
                                       type="button"
                                       className="remove-photo"
-                                      onClick={() => setReplyMemeMomentId('')}
+                                      onClick={() => setReplyToolState(null)}
                                     >
                                       Cancel
                                     </button>
@@ -2554,7 +2881,9 @@ export function GroupsModal({
                                 </div>
                               )}
 
-                              {canUseAi && replyAiMomentId === moment.id && (
+                              {canUseAi &&
+                                replyToolState?.momentId === moment.id &&
+                                replyToolState.tab === 'ai' && (
                                 <div className="prime-tool-drawer prime-reply-drawer">
                                   <div className="ai-suggestions-list">
                                     {replyAiDrafts.map((draft, idx) => (
@@ -2566,7 +2895,7 @@ export function GroupsModal({
                                             className="share-chip"
                                             onClick={() => {
                                               setReplyDrafts((prev) => ({ ...prev, [moment.id]: draft.body }));
-                                              setReplyAiMomentId('');
+                                              setReplyToolState(null);
                                             }}
                                           >
                                             Insert
@@ -2610,10 +2939,10 @@ export function GroupsModal({
                         <div className="invites-list">
                           {invites.map((inv) => {
                             const inviteLink = `${window.location.origin}/invite/${inv.invite_token}`;
-                            const shareBody = `You're invited to join "${selectedGroup.name}" on My Year in Moments!\n\nOpen this invite link: ${inviteLink}\nOr paste invite token: ${inv.invite_token}`;
+                            const shareBody = `You're invited to join "${selectedGroup.name}" on Moments 365!\n\nOpen this invite link: ${inviteLink}\nOr paste invite token: ${inv.invite_token}`;
                             const waHref = `https://wa.me/?text=${encodeURIComponent(shareBody)}`;
                             const mailHref = `mailto:${encodeURIComponent(inv.invited_email)}?subject=${encodeURIComponent(
-                              `Join "${selectedGroup.name}" on My Year in Moments`
+                              `Join "${selectedGroup.name}" on Moments 365`
                             )}&body=${encodeURIComponent(shareBody)}`;
                             return (
                               <div className="invite-row invite-row-rich" key={inv.id}>
@@ -2785,6 +3114,41 @@ export function GroupsModal({
                   </div>
                 );
               })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {bannerLightboxOpen && selectedGroupBannerUrl && selectedGroup && (
+        <div
+          className="group-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${selectedGroup.name} cover banner`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setBannerLightboxOpen(false);
+          }}
+        >
+          <div className="group-lightbox group-banner-lightbox" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="lightbox-close"
+              aria-label="Close banner viewer"
+              onClick={() => setBannerLightboxOpen(false)}
+            >
+              <X size={18} />
+            </button>
+            <div className="group-lightbox-media">
+              <img
+                src={selectedGroupBannerUrl}
+                alt={`${selectedGroup.name} full cover banner`}
+                className="group-banner-lightbox-img"
+              />
+            </div>
+            <div className="group-lightbox-details">
+              <div className="group-shared-meta">{categoryLabel(selectedGroup.category)} CIRCLE BANNER</div>
+              <h3>{selectedGroup.name}</h3>
             </div>
           </div>
         </div>

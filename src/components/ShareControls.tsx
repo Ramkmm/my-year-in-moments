@@ -18,7 +18,7 @@ export function ShareControls({
 
   const shareUrl = shareSlug ? `${window.location.origin}/share/${shareSlug}` : '';
   const encodedUrl = encodeURIComponent(shareUrl);
-  const encodedText = encodeURIComponent(`${title} — My Year in Moments`);
+  const encodedText = encodeURIComponent(`${title} — Moments 365`);
 
   const copyLink = async () => {
     if (!shareUrl) return;
@@ -64,6 +64,14 @@ export function ShareControls({
             rel="noopener noreferrer"
           >
             <Share2 size={12} /> WhatsApp
+          </a>
+          <a
+            className="share-chip"
+            href={`https://www.linkedin.com/sharing/share-offsite/?url=${encodedUrl}`}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            LinkedIn
           </a>
           <a
             className="share-chip"

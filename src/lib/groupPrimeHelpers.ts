@@ -57,7 +57,7 @@ export const MEME_TEMPLATES: MemeTemplate[] = [
     category: 'Funny / Cheers',
     name: 'Cheers Squad',
     defaultTop: 'CORE MEMORY UNLOCKED',
-    defaultBottom: 'FRAME THIS ONE FOR THE YEARBOOK',
+    defaultBottom: 'FRAME THIS ONE FOR MOMENTS 365',
     bgStart: '#7c2d12',
     bgEnd: '#581c87',
     accent: '#fed7aa',
@@ -170,13 +170,108 @@ export async function renderMemeCardToPngFile(params: {
 
   ctx.fillStyle = 'rgba(255,255,255,0.68)';
   ctx.font = '600 14px sans-serif';
-  ctx.fillText('MY YEAR IN MOMENTS · PRIME CARD', width / 2, height - 38);
+  ctx.fillText('MOMENTS 365 · PRIME CARD', width / 2, height - 38);
 
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   if (!blob) {
     throw new Error('Could not export meme card PNG.');
   }
   return new File([blob], `meme-${tpl.id}-${Date.now()}.png`, { type: 'image/png' });
+}
+
+export const GROUP_EMOJIS = [
+  '🎉',
+  '🎂',
+  '🥳',
+  '❤️',
+  '🙏',
+  '😂',
+  '🔥',
+  '👏',
+  '🌟',
+  '💐',
+  '✈️',
+  '🎓',
+  '🏆',
+  '🥂',
+  '🎊',
+] as const;
+
+export type StickerBadge = {
+  id: string;
+  label: string;
+  emoji: string;
+  bgStart: string;
+  bgEnd: string;
+  accent: string;
+};
+
+export const STICKER_BADGES: StickerBadge[] = [
+  { id: 'happy-birthday', label: 'Happy Birthday!', emoji: '🎂', bgStart: '#be185d', bgEnd: '#7c2d12', accent: '#fde68a' },
+  { id: 'congrats', label: 'Congrats!', emoji: '🎉', bgStart: '#5b21b6', bgEnd: '#1d4ed8', accent: '#fde047' },
+  { id: 'miss-you', label: 'Miss You Guys', emoji: '❤️', bgStart: '#881337', bgEnd: '#4c1d95', accent: '#fbcfe8' },
+  { id: 'legend', label: 'Legend!', emoji: '🏆', bgStart: '#92400e', bgEnd: '#451a03', accent: '#fef08a' },
+  { id: 'family-love', label: 'Family Love', emoji: '💐', bgStart: '#9d174d', bgEnd: '#581c87', accent: '#fed7aa' },
+  { id: 'trip-goals', label: 'Trip Goals', emoji: '✈️', bgStart: '#0f766e', bgEnd: '#1e3a8a', accent: '#a7f3d0' },
+  { id: 'blessed', label: 'Blessed', emoji: '🙏', bgStart: '#4338ca', bgEnd: '#6b21a8', accent: '#fde68a' },
+  { id: 'cheers', label: 'Cheers!', emoji: '🥂', bgStart: '#065f46', bgEnd: '#0f172a', accent: '#fde047' },
+];
+
+export const STICKER_REPLY_PREFIX = '[STICKER:';
+
+export function encodeStickerReply(stickerId: string): string {
+  return `[STICKER:${stickerId}]`;
+}
+
+export function getStickerById(id: string): StickerBadge {
+  return STICKER_BADGES.find((s) => s.id === id) ?? STICKER_BADGES[0];
+}
+
+export function parseStickerReply(body: string): StickerBadge | null {
+  const trimmed = body.trim();
+  if (!trimmed.startsWith(STICKER_REPLY_PREFIX) || !trimmed.endsWith(']')) return null;
+  const id = trimmed.slice(STICKER_REPLY_PREFIX.length, -1).trim();
+  return STICKER_BADGES.find((s) => s.id === id) ?? null;
+}
+
+export async function renderStickerCardToPngFile(sticker: StickerBadge): Promise<File> {
+  const width = 640;
+  const height = 340;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not initialize sticker canvas.');
+  }
+
+  const grad = ctx.createLinearGradient(0, 0, width, height);
+  grad.addColorStop(0, sticker.bgStart);
+  grad.addColorStop(1, sticker.bgEnd);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, height);
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.32)';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(18, 18, width - 36, height - 36);
+
+  ctx.textAlign = 'center';
+  ctx.font = '72px sans-serif';
+  ctx.fillText(sticker.emoji, width / 2, 140);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 38px sans-serif';
+  ctx.fillText(sticker.label.toUpperCase(), width / 2, 224);
+
+  ctx.fillStyle = sticker.accent;
+  ctx.font = '700 13px sans-serif';
+  ctx.fillText('✦  MOMENTS 365 STICKER  ✦', width / 2, 286);
+
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) {
+    throw new Error('Could not export sticker PNG.');
+  }
+  return new File([blob], `sticker-${sticker.id}-${Date.now()}.png`, { type: 'image/png' });
 }
 
 export type AiSuggestionDraft = {
