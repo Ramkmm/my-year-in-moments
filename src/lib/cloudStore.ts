@@ -3,8 +3,11 @@ import {
   categoryLabel,
   formatBytes,
   generateShareSlug,
+  getAttachmentKind,
+  getMomentAttachments,
   normalizeEventCategory,
   pad2,
+  type ChapterAttachment,
   type ChapterRow,
   type CloudYearbookBundle,
   type EventCategory,
@@ -247,19 +250,38 @@ function extensionForMime(mime: string, fallbackName?: string): string {
   if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg';
   if (lower === 'video/mp4') return 'mp4';
   if (lower === 'application/pdf') return 'pdf';
+  if (lower === 'application/msword') return 'doc';
+  if (lower === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') return 'docx';
+  if (lower === 'application/vnd.ms-excel') return 'xls';
+  if (lower === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') return 'xlsx';
+  if (lower === 'application/vnd.ms-powerpoint') return 'ppt';
+  if (lower === 'application/vnd.openxmlformats-officedocument.presentationml.presentation') return 'pptx';
   const match = fallbackName ? /\.([a-zA-Z0-9]+)$/.exec(fallbackName) : null;
-  return match ? match[1].toLowerCase() : 'jpg';
+  return match ? match[1].toLowerCase() : 'bin';
 }
 
-function inferMimeType(file: File): string {
-  if (file.type) return file.type;
-  const lower = file.name.toLowerCase();
+export function inferMimeTypeFromName(name: string): string {
+  const lower = name.toLowerCase();
   if (lower.endsWith('.mp4')) return 'video/mp4';
   if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.doc')) return 'application/msword';
+  if (lower.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  if (lower.endsWith('.xls')) return 'application/vnd.ms-excel';
+  if (lower.endsWith('.xlsx')) return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  if (lower.endsWith('.ppt')) return 'application/vnd.ms-powerpoint';
+  if (lower.endsWith('.pptx')) return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.webp')) return 'image/webp';
   if (lower.endsWith('.gif')) return 'image/gif';
-  return 'image/jpeg';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  if (/\.(jpe?g|heic|heif|bmp)$/i.test(lower)) return 'image/jpeg';
+  return 'application/octet-stream';
+}
+
+export function inferMimeType(file: File): string {
+  if (file.type) return file.type;
+  return inferMimeTypeFromName(file.name);
 }
 
 export async function signStoragePaths(paths: string[]): Promise<Record<string, string>> {
@@ -269,25 +291,37 @@ export async function signStoragePaths(paths: string[]): Promise<Record<string, 
   const supabase = requireSupabase();
   const signedMap: Record<string, string> = {};
 
-  const { data, error } = await supabase.storage.from(BUCKET).createSignedUrls(unique, 3600);
-  if (!error && Array.isArray(data)) {
-    for (const item of data) {
-      if (item.path && item.signedUrl) {
-        signedMap[item.path] = item.signedUrl;
-      }
+  try {
+    const { data, error } = await supabase.storage.from(BUCKET).createSignedUrls(unique, 3600);
+    if (!error && Array.isArray(data)) {
+      data.forEach((item, idx) => {
+        const key = item.path || unique[idx];
+        if (key && item.signedUrl) {
+          signedMap[key] = item.signedUrl;
+        }
+      });
     }
-    return signedMap;
+  } catch {
+    // Fall through to individual per-path signed URL requests below.
   }
 
-  // Fallback to individual createSignedUrl calls if batch signing fails for any path.
-  await Promise.all(
-    unique.map(async (path) => {
-      const res = await supabase.storage.from(BUCKET).createSignedUrl(path, 3600);
-      if (!res.error && res.data?.signedUrl) {
-        signedMap[path] = res.data.signedUrl;
-      }
-    })
-  );
+  // Fallback to individual createSignedUrl calls for any path that failed batch signing,
+  // so one missing/corrupted object never blanks out other cards.
+  const missing = unique.filter((path) => !signedMap[path]);
+  if (missing.length > 0) {
+    await Promise.all(
+      missing.map(async (path) => {
+        try {
+          const res = await supabase.storage.from(BUCKET).createSignedUrl(path, 3600);
+          if (!res.error && res.data?.signedUrl) {
+            signedMap[path] = res.data.signedUrl;
+          }
+        } catch {
+          // Ignore individual missing object errors.
+        }
+      })
+    );
+  }
 
   return signedMap;
 }
@@ -509,8 +543,19 @@ export function bundleToStory(bundle: CloudYearbookBundle): Story {
     .slice()
     .sort((a, b) => a.chapter_number - b.chapter_number)
     .map((ch, idx) => {
-      const chPhotos = photosByChapter.get(ch.id) ?? [];
-      const primary = chPhotos[0];
+      const chPhotos = (photosByChapter.get(ch.id) ?? [])
+        .slice()
+        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
+      const attachments: ChapterAttachment[] = chPhotos.map((p, pIdx) => ({
+        id: p.id,
+        storagePath: p.storage_path,
+        mimeType: p.mime_type,
+        sizeBytes: p.size_bytes,
+        name: p.caption ?? undefined,
+        sortOrder: p.sort_order ?? pIdx,
+      }));
+      const primary =
+        chPhotos.find((p) => getAttachmentKind(p.mime_type, p.storage_path) === 'image') ?? chPhotos[0];
       return {
         id: ch.id,
         month: pad2(idx + 1),
@@ -525,6 +570,7 @@ export function bundleToStory(bundle: CloudYearbookBundle): Story {
         photoId: primary?.id,
         photoMimeType: primary?.mime_type,
         photoSizeBytes: primary?.size_bytes,
+        attachments: attachments.length > 0 ? attachments : undefined,
         isPublic: ch.is_public,
         shareSlug: ch.share_slug ?? undefined,
         color: colors[idx % colors.length],
@@ -555,11 +601,14 @@ async function uploadPhotoAndRecord(
   userId: string,
   chapterId: string,
   file: Blob,
-  originalName?: string
+  originalName?: string,
+  sortOrder = 0,
+  caption?: string | null
 ): Promise<MomentPhotoRow> {
   const supabase = requireSupabase();
   const buffer = await file.arrayBuffer();
-  const mimeType = file.type || 'image/jpeg';
+  const mimeType =
+    file.type || (originalName ? inferMimeTypeFromName(originalName) : 'application/octet-stream');
   const blob = new Blob([buffer], { type: mimeType });
   const ext = extensionForMime(mimeType, originalName);
   const uniqueName = `${crypto.randomUUID()}.${ext}`;
@@ -582,8 +631,8 @@ async function uploadPhotoAndRecord(
       storage_path: storagePath,
       mime_type: mimeType,
       size_bytes: blob.size,
-      caption: null,
-      sort_order: 0,
+      caption: caption ?? originalName ?? null,
+      sort_order: sortOrder,
     })
     .select('id, chapter_id, owner_id, storage_path, mime_type, size_bytes, caption, sort_order, created_at')
     .single<MomentPhotoRow>();
@@ -611,6 +660,8 @@ async function deletePhotoRecordAndObject(photo: Pick<MomentPhotoRow, 'id' | 'st
 export type PendingCloudUpload = {
   blob: Blob;
   name: string;
+  mimeType: string;
+  sizeBytes: number;
   previewUrl: string;
 };
 
@@ -758,8 +809,8 @@ export async function saveCloudYearbook(params: {
     if (shiftErr) throw new Error(formatCloudError(shiftErr));
   }
 
-  // 4. Upsert chapters sequentially (1..N) and upload any pending photos for each chapter.
-  const uploadedPathsByIndex: string[] = [];
+  // 4. Upsert chapters sequentially (1..N) and upload any pending attachments for each chapter.
+  const coverImagePathsByIndex: string[] = [];
   for (let idx = 0; idx < draft.moments.length; idx++) {
     const m = draft.moments[idx];
     const chapterNumber = idx + 1;
@@ -789,20 +840,44 @@ export async function saveCloudYearbook(params: {
       savedChapterId = insCh.id;
     }
 
-    if (m.image.startsWith('pending:') && pendingUploads[m.image]) {
-      const pending = pendingUploads[m.image];
-      const photoRow = await uploadPhotoAndRecord(userId, savedChapterId, pending.blob, pending.name);
-      uploadedPathsByIndex[idx] = photoRow.storage_path;
-    } else if (m.image && !isStaticDemoImage(m.image)) {
-      uploadedPathsByIndex[idx] = m.image;
-    } else {
-      uploadedPathsByIndex[idx] = '';
+    const chapterAttachments = getMomentAttachments(m);
+    let chapterCoverImage = '';
+
+    for (let attIdx = 0; attIdx < chapterAttachments.length; attIdx++) {
+      const att = chapterAttachments[attIdx];
+      if (att.storagePath.startsWith('pending:') && pendingUploads[att.storagePath]) {
+        const pending = pendingUploads[att.storagePath];
+        const photoRow = await uploadPhotoAndRecord(
+          userId,
+          savedChapterId,
+          pending.blob,
+          pending.name,
+          attIdx,
+          pending.name
+        );
+        if (!chapterCoverImage && getAttachmentKind(photoRow.mime_type, photoRow.storage_path) === 'image') {
+          chapterCoverImage = photoRow.storage_path;
+        }
+      } else if (att.storagePath && !isStaticDemoImage(att.storagePath)) {
+        if (att.id && att.sortOrder !== attIdx) {
+          await supabase
+            .from('moment_photos')
+            .update({ sort_order: attIdx })
+            .eq('id', att.id)
+            .eq('owner_id', userId);
+        }
+        if (!chapterCoverImage && getAttachmentKind(att.mimeType, att.storagePath) === 'image') {
+          chapterCoverImage = att.storagePath;
+        }
+      }
     }
+
+    coverImagePathsByIndex[idx] = chapterCoverImage;
   }
 
-  // 5. Update cover_photo_path on the yearbook (prefer chapter 2 photo, else first non-empty photo).
+  // 5. Update cover_photo_path on the yearbook (prefer chapter 2 image, else first non-empty image).
   const coverPath =
-    uploadedPathsByIndex[1] || uploadedPathsByIndex.find((p) => Boolean(p)) || null;
+    coverImagePathsByIndex[1] || coverImagePathsByIndex.find((p) => Boolean(p)) || null;
   await supabase
     .from('yearbooks')
     .update({ cover_photo_path: coverPath })
@@ -889,10 +964,23 @@ export async function importLocalStoryToCloud(userId: string, localStory: Story)
 
       if (chErr || !ch) throw new Error(formatCloudError(chErr));
 
-      if (isLocalUploadedPhotoId(m.image) && localBlobs[m.image]) {
-        const photoRow = await uploadPhotoAndRecord(userId, ch.id, localBlobs[m.image]);
-        uploadedPhotoIds.push(photoRow.id);
-        uploadedPaths.push(photoRow.storage_path);
+      const localAtts = getMomentAttachments(m);
+      for (let attIdx = 0; attIdx < localAtts.length; attIdx++) {
+        const att = localAtts[attIdx];
+        if (isLocalUploadedPhotoId(att.storagePath) && localBlobs[att.storagePath]) {
+          const photoRow = await uploadPhotoAndRecord(
+            userId,
+            ch.id,
+            localBlobs[att.storagePath],
+            att.name,
+            attIdx,
+            att.name ?? null
+          );
+          uploadedPhotoIds.push(photoRow.id);
+          if (getAttachmentKind(photoRow.mime_type, photoRow.storage_path) === 'image') {
+            uploadedPaths.push(photoRow.storage_path);
+          }
+        }
       }
     }
 
@@ -1570,18 +1658,22 @@ export async function fetchPublicShareBySlug(slug: string): Promise<PublicShareR
 
     let photos: MomentPhotoRow[] = [];
     if (chapterIds.length > 0) {
-      const { data: phData } = await supabase
+      const { data: phData, error: phErr } = await supabase
         .from('moment_photos')
         .select('id, chapter_id, owner_id, storage_path, mime_type, size_bytes, caption, sort_order, created_at')
         .in('chapter_id', chapterIds)
-        .order('sort_order', { ascending: true });
+        .order('sort_order', { ascending: true })
+        .order('created_at', { ascending: true });
+      if (phErr) {
+        console.warn('Could not load shared chapter photos:', phErr.message);
+      }
       photos = (phData ?? []) as MomentPhotoRow[];
     }
 
     const signedUrls = await signStoragePaths([
       yb.cover_photo_path ?? '',
       ...photos.map((p) => p.storage_path),
-    ]).catch(() => ({} as Record<string, string>));
+    ]);
 
     return {
       kind: 'yearbook',
@@ -1602,15 +1694,17 @@ export async function fetchPublicShareBySlug(slug: string): Promise<PublicShareR
   if (chErr) throw new Error(formatCloudError(chErr));
   if (!ch) return null;
 
-  const { data: phData } = await supabase
+  const { data: phData, error: phErr } = await supabase
     .from('moment_photos')
     .select('id, chapter_id, owner_id, storage_path, mime_type, size_bytes, caption, sort_order, created_at')
     .eq('chapter_id', ch.id)
-    .order('sort_order', { ascending: true });
+    .order('sort_order', { ascending: true })
+    .order('created_at', { ascending: true });
+  if (phErr) {
+    console.warn('Could not load shared chapter photos:', phErr.message);
+  }
   const photos = (phData ?? []) as MomentPhotoRow[];
-  const signedUrls = await signStoragePaths(photos.map((p) => p.storage_path)).catch(
-    () => ({} as Record<string, string>)
-  );
+  const signedUrls = await signStoragePaths(photos.map((p) => p.storage_path));
 
   return { kind: 'chapter', chapter: ch, photos, signedUrls };
 }

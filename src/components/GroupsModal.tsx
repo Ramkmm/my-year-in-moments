@@ -62,6 +62,7 @@ import {
   getAttachmentKind,
   isSupportedGroupAttachment,
   pad2,
+  type AttachmentKind,
   type EventCategory,
   type GroupBlockedUserRow,
   type GroupContentReportRow,
@@ -78,7 +79,7 @@ type QueuedAttachment = {
   id: string;
   file: File;
   previewUrl: string;
-  kind: 'image' | 'video' | 'pdf';
+  kind: AttachmentKind;
 };
 
 function formatReplyTime(iso: string): string {

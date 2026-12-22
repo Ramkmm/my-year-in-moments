@@ -243,6 +243,17 @@ export type GroupMomentWithPhotos = {
 
 export type Stat = { value: string; label: string; icon: string };
 
+export type AttachmentKind = 'image' | 'video' | 'pdf' | 'word' | 'excel' | 'ppt' | 'file';
+
+export interface ChapterAttachment {
+  id?: string; // Cloud moment_photos.id or local photo UUID
+  storagePath: string; // Cloud storage_path, IndexedDB key, /moments/... path, or pending:... key
+  mimeType: string;
+  sizeBytes?: number;
+  name?: string;
+  sortOrder: number;
+}
+
 export type Moment = {
   id?: string;
   month: string;
@@ -253,10 +264,11 @@ export type Moment = {
   scope: MomentScope;
   locationName?: string;
   description: string;
-  image: string; // Local IndexedDB key, /moments/... path, or cloud storage_path
+  image: string; // Primary visual ref: IndexedDB key, /moments/... path, cloud storage_path, or pending:...
   photoId?: string; // Cloud moment_photos.id
   photoMimeType?: string;
   photoSizeBytes?: number;
+  attachments?: ChapterAttachment[];
   isPublic?: boolean;
   shareSlug?: string;
   color: string;
@@ -296,19 +308,115 @@ export type GroupMemberProfile = {
 };
 
 export const MAX_GROUP_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const MAX_CHAPTER_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const CHAPTER_ATTACHMENT_ACCEPT =
+  'image/*,video/mp4,application/pdf,.doc,.docx,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.xls,.xlsx,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.ppt,.pptx,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation';
 
-export function getAttachmentKind(mimeType: string, pathOrName = ''): 'image' | 'video' | 'pdf' {
-  const lowerMime = mimeType.toLowerCase();
-  const lowerPath = pathOrName.toLowerCase();
+export function getAttachmentKind(mimeType: string, pathOrName = ''): AttachmentKind {
+  const lowerMime = (mimeType || '').toLowerCase();
+  const lowerPath = (pathOrName || '').toLowerCase().split('?')[0];
   if (lowerMime.startsWith('video/') || lowerPath.endsWith('.mp4')) return 'video';
   if (lowerMime === 'application/pdf' || lowerPath.endsWith('.pdf')) return 'pdf';
-  return 'image';
+  if (
+    lowerMime === 'application/msword' ||
+    lowerMime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    /\.(docx?)$/i.test(lowerPath)
+  ) {
+    return 'word';
+  }
+  if (
+    lowerMime === 'application/vnd.ms-excel' ||
+    lowerMime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+    /\.(xlsx?)$/i.test(lowerPath)
+  ) {
+    return 'excel';
+  }
+  if (
+    lowerMime === 'application/vnd.ms-powerpoint' ||
+    lowerMime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation' ||
+    /\.(pptx?)$/i.test(lowerPath)
+  ) {
+    return 'ppt';
+  }
+  if (
+    lowerMime.startsWith('image/') ||
+    /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp|svg)$/i.test(lowerPath)
+  ) {
+    return 'image';
+  }
+  if (!lowerMime && !/\.[a-z0-9]{2,5}$/i.test(lowerPath)) {
+    return 'image';
+  }
+  return 'file';
+}
+
+export function attachmentBadgeLabel(kind: AttachmentKind): string {
+  switch (kind) {
+    case 'word':
+      return 'WORD';
+    case 'excel':
+      return 'EXCEL';
+    case 'ppt':
+      return 'PPT';
+    case 'pdf':
+      return 'PDF';
+    case 'video':
+      return 'MP4';
+    case 'image':
+      return 'PHOTO';
+    default:
+      return 'FILE';
+  }
+}
+
+export function getAttachmentDisplayName(att: { name?: string; storagePath?: string }): string {
+  if (att.name && att.name.trim()) return att.name.trim();
+  const raw = att.storagePath ?? '';
+  const clean = raw.split('?')[0];
+  const segment = clean.split('/').pop() ?? '';
+  return segment || 'Attachment';
+}
+
+export function getMomentAttachments(moment: Moment): ChapterAttachment[] {
+  if (moment.attachments && moment.attachments.length > 0) {
+    return moment.attachments;
+  }
+  if (moment.image) {
+    return [
+      {
+        id: moment.photoId,
+        storagePath: moment.image,
+        mimeType: moment.photoMimeType ?? '',
+        sizeBytes: moment.photoSizeBytes,
+        sortOrder: 0,
+      },
+    ];
+  }
+  return [];
 }
 
 export function isSupportedGroupAttachment(file: File): boolean {
   const mime = file.type.toLowerCase();
   if (mime.startsWith('image/') || mime === 'video/mp4' || mime === 'application/pdf') return true;
   return /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp|svg|mp4|pdf)$/i.test(file.name);
+}
+
+export function isSupportedChapterAttachment(file: File): boolean {
+  const mime = file.type.toLowerCase();
+  if (
+    mime.startsWith('image/') ||
+    mime === 'video/mp4' ||
+    mime === 'application/pdf' ||
+    mime === 'application/msword' ||
+    mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+    mime === 'application/vnd.ms-excel' ||
+    mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+    mime === 'application/vnd.ms-powerpoint' ||
+    mime === 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+  ) {
+    return true;
+  }
+  return /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp|svg|mp4|pdf|docx?|xlsx?|pptx?)$/i.test(file.name);
 }
 
 export function pad2(n: number): string {

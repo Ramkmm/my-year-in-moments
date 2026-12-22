@@ -39,6 +39,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { AuthModal } from './components/AuthModal';
+import {
+  AttachmentFileCard,
+  ChapterAttachmentsStrip,
+  resolveChapterAttachments,
+} from './components/ChapterAttachments';
+import { ChapterLightbox, type LightboxChapterItem } from './components/ChapterLightbox';
 import { GroupsModal } from './components/GroupsModal';
 import { EditorThumb, GalleryThumb, PhotoSurface } from './components/PhotoSurface';
 import { ProfileModal } from './components/ProfileModal';
@@ -57,6 +63,7 @@ import {
   formatCloudError,
   getLocalTodayIsoDate,
   importLocalStoryToCloud,
+  inferMimeType,
   saveCloudYearbook,
   signAvatarUrl,
   toggleYearbookPublicShare,
@@ -78,12 +85,20 @@ import {
 } from './lib/localBackup';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
 import {
+  CHAPTER_ATTACHMENT_ACCEPT,
   EVENT_CATEGORIES,
+  MAX_CHAPTER_ATTACHMENT_BYTES,
   MOMENT_SCOPES,
+  attachmentBadgeLabel,
   categoryLabel,
   formatBytes,
   generateShareSlug,
+  getAttachmentDisplayName,
+  getAttachmentKind,
+  getMomentAttachments,
+  isSupportedChapterAttachment,
   pad2,
+  type ChapterAttachment,
   type CloudYearbookBundle,
   type EventCategory,
   type GroupOccasionToday,
@@ -323,6 +338,7 @@ function MainApp({
   const [seedOnOpen, setSeedOnOpen] = useState(false);
   const [shareLabel, setShareLabel] = useState('Share story');
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [lightboxAttachmentIdx, setLightboxAttachmentIdx] = useState(0);
   const [saveNotice, setSaveNotice] = useState<string>('');
   const [storageWarning, setStorageWarning] = useState<string>('');
   const noticeTimerRef = useRef<number | undefined>(undefined);
@@ -508,18 +524,72 @@ function MainApp({
   const activePhotoUrls = authUser && !isDemo ? cloudSignedUrls : localPhotoUrls;
   const safeSlide = story.moments.length > 0 ? slide % story.moments.length : 0;
   const current = story.moments[safeSlide];
-  const imageUrl = (moment?: Moment) => (moment ? resolveImageUrl(moment.image, activePhotoUrls) : '');
+
+  const openChapterLightbox = (chapterIdx: number, attachmentIdx = 0) => {
+    setSlide(chapterIdx);
+    setLightboxAttachmentIdx(attachmentIdx);
+    setIsFullscreen(true);
+  };
 
   const heroMoment = useMemo(() => {
     if (story.moments.length === 0) return undefined;
+    const hasHeroImg = (m?: Moment) => {
+      if (!m) return false;
+      const resolved = resolveChapterAttachments(getMomentAttachments(m), (ref) =>
+        resolveImageUrl(ref, activePhotoUrls)
+      );
+      return resolved.some((att) => att.kind === 'image' && Boolean(att.url));
+    };
     const preferred = story.moments[1];
-    if (preferred && imageUrl(preferred)) return preferred;
-    return story.moments.find((m) => Boolean(imageUrl(m))) ?? story.moments[0];
+    if (hasHeroImg(preferred)) return preferred;
+    return story.moments.find(hasHeroImg) ?? story.moments[0];
   }, [story.moments, activePhotoUrls]);
 
-  const heroPhotoUrl = imageUrl(heroMoment);
-  const momentsWithPhotos = useMemo(
-    () => story.moments.map((m, idx) => ({ moment: m, index: idx, url: imageUrl(m) })).filter((entry) => Boolean(entry.url)),
+  const heroPhotoUrl = useMemo(() => {
+    if (!heroMoment) return '';
+    const resolved = resolveChapterAttachments(getMomentAttachments(heroMoment), (ref) =>
+      resolveImageUrl(ref, activePhotoUrls)
+    );
+    const firstImg = resolved.find((att) => att.kind === 'image' && Boolean(att.url));
+    return firstImg?.url ?? '';
+  }, [heroMoment, activePhotoUrls]);
+
+  const momentsWithPhotos = useMemo(() => {
+    const entries: { moment: Moment; index: number; attachmentIndex: number; url: string }[] = [];
+    story.moments.forEach((m, idx) => {
+      const resolved = resolveChapterAttachments(getMomentAttachments(m), (ref) =>
+        resolveImageUrl(ref, activePhotoUrls)
+      );
+      resolved.forEach((att, attIdx) => {
+        if (att.kind === 'image' && att.url) {
+          entries.push({ moment: m, index: idx, attachmentIndex: attIdx, url: att.url });
+        }
+      });
+    });
+    return entries;
+  }, [story.moments, activePhotoUrls]);
+
+  const lightboxItems: LightboxChapterItem[] = useMemo(
+    () =>
+      story.moments.map((m, idx) => {
+        const resolved = resolveChapterAttachments(getMomentAttachments(m), (ref) =>
+          resolveImageUrl(ref, activePhotoUrls)
+        );
+        return {
+          chapterNumber: idx + 1,
+          title: m.title,
+          meta: formatMomentMeta(m),
+          locationName: m.locationName,
+          description: m.description,
+          attachments: resolved.map((att) => ({
+            url: att.url,
+            kind: att.kind,
+            name: att.displayName,
+            sizeBytes: att.sizeBytes,
+            mimeType: att.mimeType,
+          })),
+        };
+      }),
     [story.moments, activePhotoUrls]
   );
 
@@ -717,17 +787,6 @@ function MainApp({
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-
-  useEffect(() => {
-    if (!isFullscreen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setIsFullscreen(false);
-      if (event.key === 'ArrowLeft') changeSlide(-1);
-      if (event.key === 'ArrowRight') changeSlide(1);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isFullscreen, story.moments.length]);
 
   const chapterCount = story.moments.length;
   const chapterHeading =
@@ -1458,42 +1517,103 @@ function MainApp({
           <div className="memory-grid">
             {story.moments.map((moment, i) => {
               const chapterNum = pad2(i + 1);
-              const url = imageUrl(moment);
+              const resolvedAtts = resolveChapterAttachments(getMomentAttachments(moment), (ref) =>
+                resolveImageUrl(ref, activePhotoUrls)
+              );
+              const primary = resolvedAtts[0];
               return (
-                <motion.button
-                  type="button"
+                <motion.article
                   className={`memory-card memory-${moment.color}`}
                   key={moment.id || `${i}-${moment.title}`}
-                  onClick={() => {
-                    setSlide(i);
-                    setIsFullscreen(true);
-                  }}
                   initial={{ opacity: 0, y: 24 }}
                   whileInView={{ opacity: 1, y: 0 }}
                   viewport={{ once: true, amount: 0.15 }}
                   transition={{ delay: (i % 2) * 0.12 }}
                 >
-                  <PhotoSurface src={url} alt={moment.title || `Chapter ${chapterNum}`} className="memory-image">
-                    <span className="memory-number">{chapterNum}</span>
-                    <span className="memory-icon">
-                      {i % 4 === 0 ? (
-                        <Sun size={17} />
-                      ) : i % 4 === 1 ? (
-                        <Compass size={17} />
-                      ) : i % 4 === 2 ? (
-                        <Heart size={17} />
-                      ) : (
-                        <Zap size={17} />
-                      )}
-                    </span>
-                    <span className="memory-view">
-                      <Maximize2 size={14} />
-                    </span>
-                  </PhotoSurface>
+                  {!primary || !primary.url || primary.kind === 'image' ? (
+                    <div
+                      className="media-clickable-wrap"
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Open ${moment.title || `Chapter ${chapterNum}`}`}
+                      onClick={() => openChapterLightbox(i, 0)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openChapterLightbox(i, 0);
+                        }
+                      }}
+                    >
+                      <PhotoSurface
+                        src={primary?.url ?? ''}
+                        alt={moment.title || `Chapter ${chapterNum}`}
+                        className="memory-image"
+                      >
+                        <span className="memory-number">{chapterNum}</span>
+                        <span className="memory-icon">
+                          {i % 4 === 0 ? (
+                            <Sun size={17} />
+                          ) : i % 4 === 1 ? (
+                            <Compass size={17} />
+                          ) : i % 4 === 2 ? (
+                            <Heart size={17} />
+                          ) : (
+                            <Zap size={17} />
+                          )}
+                        </span>
+                        <span className="memory-view">
+                          <Maximize2 size={14} />
+                        </span>
+                      </PhotoSurface>
+                    </div>
+                  ) : primary.kind === 'video' ? (
+                    <div className="memory-video-wrap">
+                      <span className="memory-number">{chapterNum}</span>
+                      <video
+                        src={primary.url}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        className="memory-video"
+                      />
+                      <button
+                        type="button"
+                        className="chapter-att-enlarge-bar"
+                        onClick={() => openChapterLightbox(i, 0)}
+                      >
+                        <Maximize2 size={12} /> Enlarge video
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="memory-doc-wrap">
+                      <span className="memory-doc-number">{chapterNum}</span>
+                      <AttachmentFileCard
+                        attachment={primary}
+                        onPreview={() => openChapterLightbox(i, 0)}
+                      />
+                    </div>
+                  )}
+
                   <div className="memory-meta">{formatMomentMeta(moment)}</div>
-                  <div className="memory-title">
-                    {moment.title || 'Untitled chapter'}
-                    <ArrowUpRight size={15} />
+                  <div className="memory-title-row">
+                    <button
+                      type="button"
+                      className="memory-title-btn"
+                      onClick={() => openChapterLightbox(i, 0)}
+                    >
+                      <span className="memory-title">
+                        {moment.title || 'Untitled chapter'}
+                        <ArrowUpRight size={15} />
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="memory-enlarge-chip"
+                      aria-label={`Enlarge ${moment.title || `Chapter ${chapterNum}`}`}
+                      onClick={() => openChapterLightbox(i, 0)}
+                    >
+                      <Maximize2 size={12} /> View
+                    </button>
                   </div>
                   {moment.locationName && (
                     <div className="memory-location">
@@ -1501,8 +1621,13 @@ function MainApp({
                     </div>
                   )}
                   <p>{moment.description || 'Tap to view this chapter or open the editor to add your memory.'}</p>
+                  <ChapterAttachmentsStrip
+                    attachments={resolvedAtts}
+                    skipFirst
+                    onOpenAttachment={(attIdx) => openChapterLightbox(i, attIdx)}
+                  />
                   <span className="memory-line" />
-                </motion.button>
+                </motion.article>
               );
             })}
           </div>
@@ -1537,14 +1662,11 @@ function MainApp({
           </h2>
           {momentsWithPhotos.length > 0 ? (
             <div className="gallery-grid">
-              {momentsWithPhotos.map(({ moment, index, url }) => (
+              {momentsWithPhotos.map(({ moment, index, attachmentIndex, url }) => (
                 <button
                   type="button"
-                  key={moment.id || `${index}-${moment.image}`}
-                  onClick={() => {
-                    setSlide(index);
-                    setIsFullscreen(true);
-                  }}
+                  key={`${moment.id || index}-${attachmentIndex}-${url}`}
+                  onClick={() => openChapterLightbox(index, attachmentIndex)}
                 >
                   <GalleryThumb key={url} src={url} alt={moment.title || `Chapter ${pad2(index + 1)}`} />
                   <span>
@@ -1615,6 +1737,12 @@ function MainApp({
                 ))}
               </div>
               <AnimatePresence mode="wait">
+                {(() => {
+                  const slideAtts = resolveChapterAttachments(getMomentAttachments(current), (ref) =>
+                    resolveImageUrl(ref, activePhotoUrls)
+                  );
+                  const slidePrimary = slideAtts[0];
+                  return (
                 <motion.article
                   key={`${isDemo ? 'demo' : 'user'}-${safeSlide}-${current.id || ''}-${current.title}`}
                   className="slide-card"
@@ -1623,15 +1751,49 @@ function MainApp({
                   exit={{ opacity: 0, x: -24 }}
                   transition={{ duration: 0.3 }}
                 >
-                  <PhotoSurface
-                    src={imageUrl(current)}
-                    alt={current.title || `Chapter ${pad2(safeSlide + 1)}`}
-                    className="slide-image"
-                  >
-                    <span className="slide-overline">{formatMomentMeta(current)}</span>
-                    <span className="slide-big-number">{pad2(safeSlide + 1)}</span>
-                    <span className="slide-corner">{story.year}</span>
-                  </PhotoSurface>
+                  {!slidePrimary || !slidePrimary.url || slidePrimary.kind === 'image' ? (
+                    <div
+                      className="media-clickable-wrap"
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Enlarge ${current.title || `Chapter ${pad2(safeSlide + 1)}`}`}
+                      onClick={() => openChapterLightbox(safeSlide, 0)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openChapterLightbox(safeSlide, 0);
+                        }
+                      }}
+                    >
+                      <PhotoSurface
+                        src={slidePrimary?.url ?? ''}
+                        alt={current.title || `Chapter ${pad2(safeSlide + 1)}`}
+                        className="slide-image"
+                      >
+                        <span className="slide-overline">{formatMomentMeta(current)}</span>
+                        <span className="slide-big-number">{pad2(safeSlide + 1)}</span>
+                        <span className="slide-corner">{story.year}</span>
+                      </PhotoSurface>
+                    </div>
+                  ) : slidePrimary.kind === 'video' ? (
+                    <div className="slide-video-wrap">
+                      <video src={slidePrimary.url} controls playsInline preload="metadata" className="slide-video" />
+                      <button
+                        type="button"
+                        className="chapter-att-enlarge-bar"
+                        onClick={() => openChapterLightbox(safeSlide, 0)}
+                      >
+                        <Maximize2 size={12} /> Enlarge video
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="slide-doc-wrap">
+                      <AttachmentFileCard
+                        attachment={slidePrimary}
+                        onPreview={() => openChapterLightbox(safeSlide, 0)}
+                      />
+                    </div>
+                  )}
                   <div className="slide-content">
                     <div>
                       <span className="slide-kicker">
@@ -1646,6 +1808,14 @@ function MainApp({
                       <p>{current.description || 'Open the story editor to add a note for this chapter.'}</p>
                     </div>
                     <div className="slide-controls">
+                      <button
+                        type="button"
+                        aria-label="Enlarge chapter"
+                        title="Enlarge chapter"
+                        onClick={() => openChapterLightbox(safeSlide, 0)}
+                      >
+                        <Maximize2 size={14} />
+                      </button>
                       <button type="button" aria-label="Previous memory" onClick={() => changeSlide(-1)}>
                         <ArrowLeft size={16} />
                       </button>
@@ -1658,6 +1828,8 @@ function MainApp({
                     </div>
                   </div>
                 </motion.article>
+                  );
+                })()}
               </AnimatePresence>
             </>
           ) : (
@@ -1847,14 +2019,21 @@ function MainApp({
                 ...next,
                 moments: normalizeMoments(next.moments),
               };
-              const requiredUploadedIds = normalizedDraft.moments
-                .map((m) => m.image)
-                .filter(isLocalUploadedPhotoId);
+              const requiredIdSet = new Set<string>();
+              for (const m of normalizedDraft.moments) {
+                if (isLocalUploadedPhotoId(m.image)) requiredIdSet.add(m.image);
+                for (const att of getMomentAttachments(m)) {
+                  if (isLocalUploadedPhotoId(att.storagePath)) {
+                    requiredIdSet.add(att.storagePath);
+                  }
+                }
+              }
+              const requiredUploadedIds = Array.from(requiredIdSet);
 
               const missingIds = await verifyLocalPhotosInDb(requiredUploadedIds);
               if (missingIds.length > 0) {
                 throw new Error(
-                  'One or more uploaded photographs could not be verified in IndexedDB. Please re-select the photo and save again.'
+                  'One or more uploaded attachments could not be verified in IndexedDB. Please re-select the file and save again.'
                 );
               }
 
@@ -1912,7 +2091,16 @@ function MainApp({
                 setEditorOpen(false);
                 return;
               }
-              const oldIds = story.moments.map((m) => m.image).filter(isLocalUploadedPhotoId);
+              const oldIds = Array.from(
+                new Set(
+                  story.moments.flatMap((m) => [
+                    ...(isLocalUploadedPhotoId(m.image) ? [m.image] : []),
+                    ...getMomentAttachments(m)
+                      .map((a) => a.storagePath)
+                      .filter(isLocalUploadedPhotoId),
+                  ])
+                )
+              );
               startBlankLocalJournal();
               for (const id of oldIds) {
                 await removeLocalPhoto(id).catch(() => {});
@@ -1959,57 +2147,19 @@ function MainApp({
         )}
       </AnimatePresence>
 
-      <AnimatePresence>
-        {isFullscreen && current && (
-          <div className="lightbox-backdrop" onClick={() => setIsFullscreen(false)}>
-            <motion.div
-              className="lightbox"
-              role="dialog"
-              aria-modal="true"
-              aria-label="Chapter slideshow"
-              onClick={(e) => e.stopPropagation()}
-              initial={{ opacity: 0, scale: 0.96 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.96 }}
-            >
-              <button
-                type="button"
-                className="lightbox-close"
-                aria-label="Close slideshow"
-                onClick={() => setIsFullscreen(false)}
-              >
-                <X size={18} />
-              </button>
-              <PhotoSurface
-                src={imageUrl(current)}
-                alt={current.title || `Chapter ${pad2(safeSlide + 1)}`}
-                className="lightbox-image"
-                eager
-              >
-                <span>
-                  CHAPTER {pad2(safeSlide + 1)} · {formatMomentMeta(current)}
-                  {current.locationName ? ` · ${current.locationName.toUpperCase()}` : ''}
-                </span>
-                <h2>{current.title || 'Untitled chapter'}</h2>
-              </PhotoSurface>
-              <div className="lightbox-bottom">
-                <p>{current.description || 'No memory note added for this chapter yet.'}</p>
-                <div>
-                  <button type="button" aria-label="Previous" onClick={() => changeSlide(-1)}>
-                    <ArrowLeft size={17} />
-                  </button>
-                  <span>
-                    {pad2(safeSlide + 1)} / {pad2(chapterCount)}
-                  </span>
-                  <button type="button" aria-label="Next" onClick={() => changeSlide(1)}>
-                    <ArrowRight size={17} />
-                  </button>
-                </div>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      {isFullscreen && lightboxItems.length > 0 && (
+        <ChapterLightbox
+          items={lightboxItems}
+          activeChapterIndex={safeSlide}
+          activeAttachmentIndex={lightboxAttachmentIdx}
+          onChangeChapter={(idx) => {
+            setSlide(idx);
+            setLightboxAttachmentIdx(0);
+          }}
+          onChangeAttachment={setLightboxAttachmentIdx}
+          onClose={() => setIsFullscreen(false)}
+        />
+      )}
     </main>
   );
 }
@@ -2124,26 +2274,88 @@ function Editor({
     setOpenChapterIndex(target);
   };
 
+  const syncChapterAttachments = (chapterIdx: number, nextList: ChapterAttachment[]) => {
+    const normalized = nextList.map((att, idx) => ({ ...att, sortOrder: idx }));
+    const firstVisual =
+      normalized.find((att) => getAttachmentKind(att.mimeType, att.name || att.storagePath) === 'image') ??
+      normalized[0];
+    setDraft((prev) => ({
+      ...prev,
+      moments: prev.moments.map((m, idx) =>
+        idx === chapterIdx
+          ? {
+              ...m,
+              attachments: normalized,
+              image: firstVisual?.storagePath ?? '',
+              photoId: firstVisual?.id,
+              photoMimeType: firstVisual?.mimeType,
+              photoSizeBytes: firstVisual?.sizeBytes,
+            }
+          : m
+      ),
+    }));
+  };
+
+  const removeChapterAttachment = (chapterIdx: number, attIdx: number) => {
+    const chapter = draft.moments[chapterIdx];
+    if (!chapter) return;
+    const currentList = getMomentAttachments(chapter);
+    const target = currentList[attIdx];
+    if (!target) return;
+
+    if (isCloud) {
+      if (target.id && !target.storagePath.startsWith('pending:')) {
+        removedCloudPhotoIdsRef.current.add(target.id);
+      }
+      if (target.storagePath.startsWith('pending:')) {
+        const oldPending = pendingCloudUploads[target.storagePath];
+        if (oldPending) URL.revokeObjectURL(oldPending.previewUrl);
+        setPendingCloudUploads((prev) => {
+          const copy = { ...prev };
+          delete copy[target.storagePath];
+          return copy;
+        });
+      }
+    } else if (isLocalUploadedPhotoId(target.storagePath)) {
+      if (newlyUploadedLocalRef.current.has(target.storagePath)) {
+        newlyUploadedLocalRef.current.delete(target.storagePath);
+        void onDiscardUnsavedLocalPhotos([target.storagePath]);
+      } else {
+        pendingLocalDeleteRef.current.add(target.storagePath);
+      }
+    }
+
+    syncChapterAttachments(
+      chapterIdx,
+      currentList.filter((_, idx) => idx !== attIdx)
+    );
+  };
+
   const deleteChapter = (index: number) => {
     const target = draft.moments[index];
     if (target) {
-      if (isCloud) {
-        if (target.photoId) removedCloudPhotoIdsRef.current.add(target.photoId);
-        if (target.image.startsWith('pending:')) {
-          const entry = pendingCloudUploads[target.image];
-          if (entry) URL.revokeObjectURL(entry.previewUrl);
-          setPendingCloudUploads((prev) => {
-            const copy = { ...prev };
-            delete copy[target.image];
-            return copy;
-          });
-        }
-      } else if (target.image && isLocalUploadedPhotoId(target.image)) {
-        if (newlyUploadedLocalRef.current.has(target.image)) {
-          newlyUploadedLocalRef.current.delete(target.image);
-          void onDiscardUnsavedLocalPhotos([target.image]);
-        } else {
-          pendingLocalDeleteRef.current.add(target.image);
+      const targetAtts = getMomentAttachments(target);
+      for (const att of targetAtts) {
+        if (isCloud) {
+          if (att.id && !att.storagePath.startsWith('pending:')) {
+            removedCloudPhotoIdsRef.current.add(att.id);
+          }
+          if (att.storagePath.startsWith('pending:')) {
+            const entry = pendingCloudUploads[att.storagePath];
+            if (entry) URL.revokeObjectURL(entry.previewUrl);
+            setPendingCloudUploads((prev) => {
+              const copy = { ...prev };
+              delete copy[att.storagePath];
+              return copy;
+            });
+          }
+        } else if (att.storagePath && isLocalUploadedPhotoId(att.storagePath)) {
+          if (newlyUploadedLocalRef.current.has(att.storagePath)) {
+            newlyUploadedLocalRef.current.delete(att.storagePath);
+            void onDiscardUnsavedLocalPhotos([att.storagePath]);
+          } else {
+            pendingLocalDeleteRef.current.add(att.storagePath);
+          }
         }
       }
     }
@@ -2377,9 +2589,7 @@ function Editor({
 
           {draft.moments.map((item, i) => {
             const chapterNum = pad2(i + 1);
-            const previewUrl = item.image.startsWith('pending:')
-              ? pendingCloudUploads[item.image]?.previewUrl ?? ''
-              : resolveImageUrl(item.image, photoUrls);
+            const chapterAttachments = getMomentAttachments(item);
 
             return (
               <details
@@ -2492,71 +2702,125 @@ function Editor({
                   )}
 
                   <div className="photo-editor field-wide">
-                    {previewUrl && (
-                      <EditorThumb key={previewUrl} src={previewUrl} alt={`Selected chapter ${chapterNum}`} />
+                    {chapterAttachments.length > 0 && (
+                      <div className="editor-attachments-grid">
+                        {chapterAttachments.map((att, attIdx) => {
+                          const attUrl = att.storagePath.startsWith('pending:')
+                            ? pendingCloudUploads[att.storagePath]?.previewUrl ?? ''
+                            : resolveImageUrl(att.storagePath, photoUrls);
+                          const kind = getAttachmentKind(att.mimeType, att.name || att.storagePath);
+                          const displayName = getAttachmentDisplayName(att);
+                          const badge = attachmentBadgeLabel(kind);
+
+                          return (
+                            <div className="editor-att-card" key={`${att.storagePath}-${attIdx}`}>
+                              {kind === 'image' && attUrl ? (
+                                <EditorThumb src={attUrl} alt={displayName} />
+                              ) : kind === 'video' && attUrl ? (
+                                <video src={attUrl} controls playsInline preload="metadata" className="editor-att-video" />
+                              ) : (
+                                <div className="editor-att-doc">
+                                  <span className={`doc-badge doc-badge-${kind}`}>{badge}</span>
+                                  <strong title={displayName}>{displayName}</strong>
+                                  {att.sizeBytes ? <span>{formatBytes(att.sizeBytes)}</span> : null}
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                className="remove-photo editor-att-remove"
+                                onClick={() => removeChapterAttachment(i, attIdx)}
+                              >
+                                <Trash2 size={12} /> Remove
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
+
                     <label className="upload-button">
                       <Upload size={14} />
-                      {item.image ? 'Replace photograph' : 'Add a photograph'}
+                      {chapterAttachments.length > 0
+                        ? `Add more files (${chapterAttachments.length} attached)`
+                        : 'Add photos, videos, PDF, Word, Excel, PPT'}
                       <input
                         type="file"
-                        accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+                        multiple
+                        accept={CHAPTER_ATTACHMENT_ACCEPT}
                         onChange={async (e) => {
                           const input = e.currentTarget;
-                          const file = input.files?.[0];
-                          if (!file) return;
-                          const validType =
-                            ['image/jpeg', 'image/png', 'image/webp'].includes(file.type) ||
-                            /\.(jpe?g|png|webp)$/i.test(file.name);
-                          if (!validType) {
-                            setUploadError('Please choose a JPG, PNG, or WebP photograph.');
+                          const files = Array.from(input.files ?? []);
+                          if (files.length === 0) return;
+
+                          const validFiles: File[] = [];
+                          for (const file of files) {
+                            if (!isSupportedChapterAttachment(file)) {
+                              setUploadError(
+                                `${file.name}: supported formats are images, MP4, PDF, Word (.doc/.docx), Excel (.xls/.xlsx), and PPT (.ppt/.pptx).`
+                              );
+                              continue;
+                            }
+                            if (file.size > MAX_CHAPTER_ATTACHMENT_BYTES) {
+                              setUploadError(`${file.name} exceeds the 50 MB per-file limit.`);
+                              continue;
+                            }
+                            validFiles.push(file);
+                          }
+
+                          if (validFiles.length === 0) {
                             input.value = '';
                             return;
                           }
+
                           setUploadError('');
                           setSaveError('');
                           setUploadingCount((c) => c + 1);
                           try {
-                            if (isCloud) {
-                              if (item.photoId) {
-                                removedCloudPhotoIdsRef.current.add(item.photoId);
+                            const existing = getMomentAttachments(item);
+                            const appended: ChapterAttachment[] = [];
+
+                            for (const file of validFiles) {
+                              const mimeType = inferMimeType(file);
+                              if (isCloud) {
+                                const buffer = await file.arrayBuffer();
+                                const blob = new Blob([buffer], { type: mimeType });
+                                const key = `pending:${crypto.randomUUID()}`;
+                                const preview = URL.createObjectURL(blob);
+                                setPendingCloudUploads((prev) => ({
+                                  ...prev,
+                                  [key]: {
+                                    blob,
+                                    name: file.name,
+                                    mimeType,
+                                    sizeBytes: file.size,
+                                    previewUrl: preview,
+                                  },
+                                }));
+                                appended.push({
+                                  storagePath: key,
+                                  mimeType,
+                                  sizeBytes: file.size,
+                                  name: file.name,
+                                  sortOrder: existing.length + appended.length,
+                                });
+                              } else {
+                                const id = await onLocalPhoto(file);
+                                newlyUploadedLocalRef.current.add(id);
+                                appended.push({
+                                  id,
+                                  storagePath: id,
+                                  mimeType,
+                                  sizeBytes: file.size,
+                                  name: file.name,
+                                  sortOrder: existing.length + appended.length,
+                                });
                               }
-                              if (item.image.startsWith('pending:')) {
-                                const oldPending = pendingCloudUploads[item.image];
-                                if (oldPending) URL.revokeObjectURL(oldPending.previewUrl);
-                              }
-                              const buffer = await file.arrayBuffer();
-                              const blob = new Blob([buffer], { type: file.type || 'image/jpeg' });
-                              const key = `pending:${crypto.randomUUID()}`;
-                              const preview = URL.createObjectURL(blob);
-                              setPendingCloudUploads((prev) => {
-                                const copy = { ...prev };
-                                if (item.image.startsWith('pending:')) delete copy[item.image];
-                                copy[key] = { blob, name: file.name, previewUrl: preview };
-                                return copy;
-                              });
-                              setDraft((prev) => ({
-                                ...prev,
-                                moments: prev.moments.map((m, idx) =>
-                                  idx === i ? { ...m, image: key, photoId: undefined } : m
-                                ),
-                              }));
-                            } else {
-                              const id = await onLocalPhoto(file);
-                              newlyUploadedLocalRef.current.add(id);
-                              if (item.image && isLocalUploadedPhotoId(item.image)) {
-                                if (newlyUploadedLocalRef.current.has(item.image)) {
-                                  newlyUploadedLocalRef.current.delete(item.image);
-                                  await onDiscardUnsavedLocalPhotos([item.image]);
-                                } else {
-                                  pendingLocalDeleteRef.current.add(item.image);
-                                }
-                              }
-                              updateMoment(i, 'image', id);
                             }
+
+                            syncChapterAttachments(i, [...existing, ...appended]);
                           } catch (err) {
                             setUploadError(
-                              err instanceof Error ? err.message : 'Could not prepare that photograph.'
+                              err instanceof Error ? err.message : 'Could not prepare selected files.'
                             );
                           } finally {
                             setUploadingCount((c) => Math.max(0, c - 1));
@@ -2565,44 +2829,6 @@ function Editor({
                         }}
                       />
                     </label>
-                    {item.image && (
-                      <button
-                        type="button"
-                        className="remove-photo"
-                        onClick={() => {
-                          if (isCloud) {
-                            if (item.photoId) removedCloudPhotoIdsRef.current.add(item.photoId);
-                            if (item.image.startsWith('pending:')) {
-                              const oldPending = pendingCloudUploads[item.image];
-                              if (oldPending) URL.revokeObjectURL(oldPending.previewUrl);
-                              setPendingCloudUploads((prev) => {
-                                const copy = { ...prev };
-                                delete copy[item.image];
-                                return copy;
-                              });
-                            }
-                            setDraft((prev) => ({
-                              ...prev,
-                              moments: prev.moments.map((m, idx) =>
-                                idx === i ? { ...m, image: '', photoId: undefined } : m
-                              ),
-                            }));
-                          } else {
-                            if (isLocalUploadedPhotoId(item.image)) {
-                              if (newlyUploadedLocalRef.current.has(item.image)) {
-                                newlyUploadedLocalRef.current.delete(item.image);
-                                void onDiscardUnsavedLocalPhotos([item.image]);
-                              } else {
-                                pendingLocalDeleteRef.current.add(item.image);
-                              }
-                            }
-                            updateMoment(i, 'image', '');
-                          }
-                        }}
-                      >
-                        <Trash2 size={13} /> Remove photo
-                      </button>
-                    )}
                     <div className="chapter-reorder-group">
                       <button
                         type="button"

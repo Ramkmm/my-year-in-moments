@@ -1,6 +1,7 @@
 import {
   normalizeEventCategory,
   pad2,
+  type ChapterAttachment,
   type Moment,
   type MomentScope,
   type Stat,
@@ -121,14 +122,26 @@ export function sanitizeImageRef(image: string): string {
 }
 
 export function normalizeMoments(moments: Moment[]): Moment[] {
-  return moments.map((item, idx) => ({
-    ...item,
-    id: item.id || `chapter-${idx}-${item.title}`,
-    month: pad2(idx + 1),
-    category: item.category ?? normalizeEventCategory(item.type),
-    scope: item.scope ?? 'yearly',
-    image: sanitizeImageRef(item.image),
-  }));
+  return moments.map((item, idx) => {
+    const cleanAttachments = Array.isArray(item.attachments)
+      ? item.attachments
+          .map((att, attIdx) => ({
+            ...att,
+            storagePath: sanitizeImageRef(att.storagePath),
+            sortOrder: attIdx,
+          }))
+          .filter((att) => Boolean(att.storagePath))
+      : undefined;
+    return {
+      ...item,
+      id: item.id || `chapter-${idx}-${item.title}`,
+      month: pad2(idx + 1),
+      category: item.category ?? normalizeEventCategory(item.type),
+      scope: item.scope ?? 'yearly',
+      image: sanitizeImageRef(item.image),
+      attachments: cleanAttachments && cleanAttachments.length > 0 ? cleanAttachments : undefined,
+    };
+  });
 }
 
 export function isLocalUploadedPhotoId(imageRef: string): boolean {
@@ -212,7 +225,7 @@ export async function getLocalPhotoBlobs(): Promise<Record<string, Blob>> {
 
 export async function saveLocalPhoto(id: string, file: Blob): Promise<void> {
   const buffer = await file.arrayBuffer();
-  const blob = new Blob([buffer], { type: file.type || 'image/jpeg' });
+  const blob = new Blob([buffer], { type: file.type || 'application/octet-stream' });
   const db = await openPhotoDb();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -328,6 +341,19 @@ export function parseSavedStory(raw: string | null): Story | null {
             ? normalizeEventCategory(item.category)
             : normalizeEventCategory(typeStr);
         const scope: MomentScope = item.scope === 'short_term' ? 'short_term' : 'yearly';
+        const parsedAttachments: ChapterAttachment[] | undefined = Array.isArray(item.attachments)
+          ? item.attachments
+              .filter((a): a is Record<string, unknown> => typeof a === 'object' && a !== null)
+              .map((a, aIdx) => ({
+                id: typeof a.id === 'string' ? a.id : undefined,
+                storagePath: typeof a.storagePath === 'string' ? a.storagePath : '',
+                mimeType: typeof a.mimeType === 'string' ? a.mimeType : '',
+                sizeBytes: typeof a.sizeBytes === 'number' ? a.sizeBytes : undefined,
+                name: typeof a.name === 'string' ? a.name : undefined,
+                sortOrder: typeof a.sortOrder === 'number' ? a.sortOrder : aIdx,
+              }))
+              .filter((a) => Boolean(a.storagePath))
+          : undefined;
         return {
           id: typeof item.id === 'string' && item.id ? item.id : undefined,
           month: typeof item.month === 'string' ? item.month : pad2(idx + 1),
@@ -339,6 +365,9 @@ export function parseSavedStory(raw: string | null): Story | null {
           locationName: typeof item.locationName === 'string' ? item.locationName : undefined,
           description: typeof item.description === 'string' ? item.description : '',
           image: typeof item.image === 'string' ? item.image : '',
+          photoMimeType: typeof item.photoMimeType === 'string' ? item.photoMimeType : undefined,
+          photoSizeBytes: typeof item.photoSizeBytes === 'number' ? item.photoSizeBytes : undefined,
+          attachments: parsedAttachments && parsedAttachments.length > 0 ? parsedAttachments : undefined,
           color: typeof item.color === 'string' && item.color ? item.color : colors[idx % colors.length],
         };
       });
