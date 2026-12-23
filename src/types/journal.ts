@@ -198,6 +198,7 @@ export interface GroupMeetingRow {
   id: string;
   group_id: string;
   host_id: string;
+  started_by?: string | null;
   mode: GroupMeetingMode;
   room_slug: string;
   title?: string | null;
@@ -456,9 +457,7 @@ export function getMomentAttachments(moment: Moment): ChapterAttachment[] {
 }
 
 export function isSupportedGroupAttachment(file: File): boolean {
-  const mime = file.type.toLowerCase();
-  if (mime.startsWith('image/') || mime === 'video/mp4' || mime === 'application/pdf') return true;
-  return /\.(jpe?g|png|webp|gif|heic|heif|avif|bmp|svg|mp4|pdf)$/i.test(file.name);
+  return isSupportedChapterAttachment(file);
 }
 
 export function isSupportedChapterAttachment(file: File): boolean {

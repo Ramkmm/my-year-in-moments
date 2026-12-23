@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import {
   Check,
@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   FileText,
+  Hand,
   MessageSquare,
   Mic,
   MicOff,
@@ -15,7 +16,10 @@ import {
   Phone,
   PhoneOff,
   Send,
+  Shield,
   ShieldAlert,
+  Smile,
+  Sparkles,
   Video,
   VideoOff,
   X,
@@ -25,6 +29,12 @@ import {
   inspectSuspiciousLinks,
   uploadCallSharedFile,
 } from '../lib/cloudStore';
+import {
+  GROUP_EMOJIS,
+  STICKER_BADGES,
+  encodeStickerReply,
+  parseStickerReply,
+} from '../lib/groupPrimeHelpers';
 import { supabase } from '../lib/supabase';
 import {
   CHAPTER_ATTACHMENT_ACCEPT,
@@ -52,6 +62,22 @@ type CallPresenceMeta = {
   muted: boolean;
   cameraOff: boolean;
   presenting?: boolean;
+  handRaised?: boolean;
+  handRaisedAt?: number | null;
+};
+
+type HostControlAction =
+  | 'mute-mic'
+  | 'allow-mic'
+  | 'disable-camera'
+  | 'allow-camera'
+  | 'lower-hand';
+
+type HostControlPayload = {
+  id: string;
+  from: string;
+  targetUserId: string | 'all';
+  action: HostControlAction;
 };
 
 type SignalPayload =
@@ -62,11 +88,21 @@ type SignalPayload =
       muted: boolean;
       cameraOff: boolean;
       presenting?: boolean;
+      handRaised?: boolean;
+      handRaisedAt?: number | null;
     }
   | { type: 'offer'; from: string; to: string; sdp: RTCSessionDescriptionInit }
   | { type: 'answer'; from: string; to: string; sdp: RTCSessionDescriptionInit }
   | { type: 'ice-candidate'; from: string; to: string; candidate: RTCIceCandidateInit }
-  | { type: 'state'; from: string; muted: boolean; cameraOff: boolean; presenting?: boolean }
+  | {
+      type: 'state';
+      from: string;
+      muted: boolean;
+      cameraOff: boolean;
+      presenting?: boolean;
+      handRaised?: boolean;
+      handRaisedAt?: number | null;
+    }
   | { type: 'leave'; from: string }
   | { type: 'meeting-ended'; from: string };
 
@@ -106,6 +142,31 @@ function formatChatTime(iso: string): string {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+function insertEmojiAtCursor(
+  el: HTMLInputElement | null,
+  currentValue: string,
+  emoji: string,
+  applyValue: (next: string) => void
+): void {
+  if (!el) {
+    applyValue(`${currentValue}${emoji}`);
+    return;
+  }
+  const start = el.selectionStart ?? currentValue.length;
+  const end = el.selectionEnd ?? start;
+  const next = `${currentValue.slice(0, start)}${emoji}${currentValue.slice(end)}`;
+  applyValue(next);
+  const nextCaret = start + emoji.length;
+  window.requestAnimationFrame(() => {
+    el.focus();
+    try {
+      el.setSelectionRange(nextCaret, nextCaret);
+    } catch {
+      // Ignore selection restrictions.
+    }
+  });
+}
+
 function StreamMediaTile({
   stream,
   displayName,
@@ -116,7 +177,10 @@ function StreamMediaTile({
   speaking,
   voiceOnly,
   presenting,
+  handRaised,
   isPresentationStage = false,
+  canHostModerate = false,
+  onHostAction,
 }: {
   stream: MediaStream | null;
   displayName: string;
@@ -127,7 +191,10 @@ function StreamMediaTile({
   speaking: boolean;
   voiceOnly: boolean;
   presenting?: boolean;
+  handRaised?: boolean;
   isPresentationStage?: boolean;
+  canHostModerate?: boolean;
+  onHostAction?: (action: HostControlAction) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -151,7 +218,7 @@ function StreamMediaTile({
     <div
       className={`webrtc-tile ${isPresentationStage ? 'webrtc-stage-tile' : ''} ${
         speaking && !muted ? 'is-speaking' : ''
-      }`}
+      } ${handRaised && !isPresentationStage ? 'is-hand-raised' : ''}`}
     >
       {hasLiveVideo ? (
         <video
@@ -176,31 +243,74 @@ function StreamMediaTile({
         </div>
       )}
 
+      {handRaised && !isPresentationStage && (
+        <div className="webrtc-hand-raised-pill" aria-label={`${displayName} raised hand`}>
+          <Hand size={11} /> Hand Raised
+        </div>
+      )}
+
       {!isLocal && !isPresentationStage && <audio ref={audioRef} autoPlay playsInline />}
 
       <div className="webrtc-tile-footer">
-        <strong>
-          {displayName}
-          {isLocal ? ' (You)' : ''}
-          {isPresentationStage ? ' — Presenting Screen' : ''}
-        </strong>
-        <div className="webrtc-tile-badges">
-          {presenting && !isPresentationStage && (
-            <span className="webrtc-badge presenting" title="Presenting screen">
-              <Monitor size={11} /> Presenting
-            </span>
-          )}
-          {muted && (
-            <span className="webrtc-badge muted" title="Microphone muted">
-              <MicOff size={11} />
-            </span>
-          )}
-          {!voiceOnly && cameraOff && !presenting && (
-            <span className="webrtc-badge" title="Camera off">
-              <VideoOff size={11} />
-            </span>
-          )}
+        <div className="webrtc-tile-footer-row">
+          <strong>
+            {displayName}
+            {isLocal ? ' (You)' : ''}
+            {isPresentationStage ? ' — Presenting Screen' : ''}
+          </strong>
+          <div className="webrtc-tile-badges">
+            {presenting && !isPresentationStage && (
+              <span className="webrtc-badge presenting" title="Presenting screen">
+                <Monitor size={11} /> Presenting
+              </span>
+            )}
+            {muted && (
+              <span className="webrtc-badge muted" title="Microphone muted">
+                <MicOff size={11} />
+              </span>
+            )}
+            {!voiceOnly && cameraOff && !presenting && (
+              <span className="webrtc-badge" title="Camera off">
+                <VideoOff size={11} />
+              </span>
+            )}
+          </div>
         </div>
+
+        {canHostModerate && !isLocal && !isPresentationStage && onHostAction && (
+          <div className="webrtc-tile-host-actions">
+            <button
+              type="button"
+              className="webrtc-host-mini-btn"
+              onClick={() => onHostAction(muted ? 'allow-mic' : 'mute-mic')}
+              title={muted ? 'Ask participant to unmute mic' : 'Mute participant mic'}
+            >
+              {muted ? <Mic size={11} /> : <MicOff size={11} />}
+              {muted ? 'Request Unmute' : 'Mute Mic'}
+            </button>
+            {!voiceOnly && (
+              <button
+                type="button"
+                className="webrtc-host-mini-btn"
+                onClick={() => onHostAction(cameraOff ? 'allow-camera' : 'disable-camera')}
+                title={cameraOff ? 'Allow participant camera' : 'Turn off participant camera'}
+              >
+                {cameraOff ? <Video size={11} /> : <VideoOff size={11} />}
+                {cameraOff ? 'Allow Camera' : 'Camera Off'}
+              </button>
+            )}
+            {handRaised && (
+              <button
+                type="button"
+                className="webrtc-host-mini-btn is-hand"
+                onClick={() => onHostAction('lower-hand')}
+                title="Lower participant's raised hand"
+              >
+                <Hand size={11} /> Lower Hand
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -212,6 +322,7 @@ export function GroupCallModal({
   currentUserId,
   currentUserDisplayName,
   currentUserAvatarUrl,
+  isGroupOwner = false,
   isOwnerOrHost,
   resolveParticipant,
   onEndMeeting,
@@ -222,12 +333,20 @@ export function GroupCallModal({
   currentUserId: string;
   currentUserDisplayName: string;
   currentUserAvatarUrl?: string;
+  isGroupOwner?: boolean;
   isOwnerOrHost: boolean;
   resolveParticipant: (userId: string) => { label: string; avatarSrc: string };
   onEndMeeting: (meetingId: string) => Promise<void>;
   onLeave: () => void;
 }) {
   const voiceOnly = meeting.mode === 'voice';
+  const isHostModerator = Boolean(
+    isGroupOwner ||
+      isOwnerOrHost ||
+      meeting.host_id === currentUserId ||
+      meeting.started_by === currentUserId
+  );
+
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
   const [presenting, setPresenting] = useState(false);
@@ -236,16 +355,23 @@ export function GroupCallModal({
   const [cameraOff, setCameraOff] = useState(voiceOnly);
   const [hasAudioTrack, setHasAudioTrack] = useState(false);
   const [hasVideoTrack, setHasVideoTrack] = useState(false);
+  const [handRaised, setHandRaised] = useState(false);
+  const [handRaisedAt, setHandRaisedAt] = useState<number | null>(null);
+  const [hostMuteLocked, setHostMuteLocked] = useState(false);
+  const [hostCameraLocked, setHostCameraLocked] = useState(false);
+  const [unmutePromptOpen, setUnmutePromptOpen] = useState(false);
+  const [cameraPromptOpen, setCameraPromptOpen] = useState(false);
   const [peers, setPeers] = useState<Record<string, CallPresenceMeta>>({});
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [speakingIds, setSpeakingIds] = useState<Record<string, boolean>>({});
   const [ending, setEnding] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
 
-  // Live chat & file sharing drawer state
+  // Live chat, emoji/sticker & file sharing drawer state
   const [chatOpen, setChatOpen] = useState(false);
   const [chatMessages, setChatMessages] = useState<CallChatMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
+  const [chatPickerTab, setChatPickerTab] = useState<'' | 'emoji' | 'sticker'>('');
   const [unreadChatCount, setUnreadChatCount] = useState(0);
   const [uploadingChatFile, setUploadingChatFile] = useState(false);
   const [chatError, setChatError] = useState('');
@@ -259,8 +385,13 @@ export function GroupCallModal({
   const mutedRef = useRef(muted);
   const cameraOffRef = useRef(cameraOff);
   const presentingRef = useRef(presenting);
+  const handRaisedRef = useRef(handRaised);
+  const handRaisedAtRef = useRef(handRaisedAt);
+  const hasAudioTrackRef = useRef(hasAudioTrack);
+  const hasVideoTrackRef = useRef(hasVideoTrack);
   const chatOpenRef = useRef(chatOpen);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
   const chatFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -274,6 +405,22 @@ export function GroupCallModal({
   useEffect(() => {
     presentingRef.current = presenting;
   }, [presenting]);
+
+  useEffect(() => {
+    handRaisedRef.current = handRaised;
+  }, [handRaised]);
+
+  useEffect(() => {
+    handRaisedAtRef.current = handRaisedAt;
+  }, [handRaisedAt]);
+
+  useEffect(() => {
+    hasAudioTrackRef.current = hasAudioTrack;
+  }, [hasAudioTrack]);
+
+  useEffect(() => {
+    hasVideoTrackRef.current = hasVideoTrack;
+  }, [hasVideoTrack]);
 
   useEffect(() => {
     chatOpenRef.current = chatOpen;
@@ -321,10 +468,44 @@ export function GroupCallModal({
     void ch.send({ type: 'broadcast', event: 'chat', payload: msg });
   };
 
+  const sendHostControl = (targetUserId: string | 'all', action: HostControlAction) => {
+    const ch = channelRef.current;
+    if (!ch || !isHostModerator) return;
+    const payload: HostControlPayload = {
+      id: crypto.randomUUID(),
+      from: currentUserId,
+      targetUserId,
+      action,
+    };
+    void ch.send({ type: 'broadcast', event: 'host-control', payload });
+
+    // Optimistically reflect target state in host's local UI until peer presence syncs back.
+    setPeers((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const uid of Object.keys(next)) {
+        if (targetUserId !== 'all' && uid !== targetUserId) continue;
+        if (action === 'mute-mic') {
+          next[uid] = { ...next[uid], muted: true };
+          changed = true;
+        } else if (action === 'disable-camera') {
+          next[uid] = { ...next[uid], cameraOff: true };
+          changed = true;
+        } else if (action === 'lower-hand') {
+          next[uid] = { ...next[uid], handRaised: false, handRaisedAt: null };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
+
   const syncTrackAndPresence = (
     nextMuted: boolean,
     nextCameraOff: boolean,
-    nextPresenting = presentingRef.current
+    nextPresenting = presentingRef.current,
+    nextHandRaised = handRaisedRef.current,
+    nextHandRaisedAt = handRaisedAtRef.current
   ) => {
     const meta: CallPresenceMeta = {
       userId: currentUserId,
@@ -333,6 +514,8 @@ export function GroupCallModal({
       muted: nextMuted,
       cameraOff: nextCameraOff,
       presenting: nextPresenting,
+      handRaised: nextHandRaised,
+      handRaisedAt: nextHandRaisedAt,
     };
     if (channelRef.current) {
       void channelRef.current.track(meta).catch(() => {});
@@ -343,6 +526,8 @@ export function GroupCallModal({
       muted: nextMuted,
       cameraOff: nextCameraOff,
       presenting: nextPresenting,
+      handRaised: nextHandRaised,
+      handRaisedAt: nextHandRaisedAt,
     });
   };
 
@@ -488,7 +673,7 @@ export function GroupCallModal({
     }
   };
 
-  // Capture local audio/video gracefully and initialize Supabase Realtime signaling + chat
+  // Capture local audio/video gracefully and initialize Supabase Realtime signaling + host control + chat
   useEffect(() => {
     let active = true;
 
@@ -538,6 +723,8 @@ export function GroupCallModal({
       setLocalStream(capturedStream);
       const audioExists = Boolean(capturedStream && capturedStream.getAudioTracks().length > 0);
       const videoExists = Boolean(capturedStream && capturedStream.getVideoTracks().length > 0);
+      hasAudioTrackRef.current = audioExists;
+      hasVideoTrackRef.current = videoExists;
       setHasAudioTrack(audioExists);
       setHasVideoTrack(videoExists);
       if (!audioExists) setMuted(true);
@@ -574,6 +761,8 @@ export function GroupCallModal({
             muted: Boolean(latest?.muted),
             cameraOff: Boolean(latest?.cameraOff),
             presenting: Boolean(latest?.presenting),
+            handRaised: Boolean(latest?.handRaised),
+            handRaisedAt: typeof latest?.handRaisedAt === 'number' ? latest.handRaisedAt : null,
           };
           if (currentUserId < uid && !pcsRef.current.has(uid)) {
             void initiateOfferTo(uid);
@@ -614,6 +803,80 @@ export function GroupCallModal({
             setUnreadChatCount((n) => n + 1);
           }
         })
+        .on('broadcast', { event: 'host-control' }, ({ payload }) => {
+          const ctrl = payload as HostControlPayload | undefined;
+          if (!ctrl || ctrl.from === currentUserId) return;
+          if (ctrl.targetUserId !== 'all' && ctrl.targetUserId !== currentUserId) return;
+
+          const stream = localStreamRef.current;
+
+          if (ctrl.action === 'mute-mic') {
+            if (stream) {
+              stream.getAudioTracks().forEach((track) => {
+                track.enabled = false;
+              });
+            }
+            mutedRef.current = true;
+            setMuted(true);
+            setHostMuteLocked(true);
+            setUnmutePromptOpen(false);
+            setMediaNotice('Muted by group host.');
+            syncTrackAndPresence(true, cameraOffRef.current, presentingRef.current);
+            return;
+          }
+
+          if (ctrl.action === 'allow-mic') {
+            setHostMuteLocked(false);
+            if (mutedRef.current && hasAudioTrackRef.current) {
+              setUnmutePromptOpen(true);
+              setMediaNotice('The group host lifted the mic lock and invited you to unmute.');
+            } else {
+              setMediaNotice('The group host allowed microphones.');
+            }
+            return;
+          }
+
+          if (ctrl.action === 'disable-camera') {
+            if (stream) {
+              stream.getVideoTracks().forEach((track) => {
+                track.enabled = false;
+              });
+            }
+            cameraOffRef.current = true;
+            setCameraOff(true);
+            setHostCameraLocked(true);
+            setCameraPromptOpen(false);
+            setMediaNotice('Camera turned off by group host.');
+            syncTrackAndPresence(mutedRef.current, true, presentingRef.current);
+            return;
+          }
+
+          if (ctrl.action === 'allow-camera') {
+            setHostCameraLocked(false);
+            if (!voiceOnly && hasVideoTrackRef.current && cameraOffRef.current) {
+              setCameraPromptOpen(true);
+              setMediaNotice('The group host invited you to turn your camera on.');
+            } else {
+              setMediaNotice('The group host allowed cameras.');
+            }
+            return;
+          }
+
+          if (ctrl.action === 'lower-hand') {
+            handRaisedRef.current = false;
+            handRaisedAtRef.current = null;
+            setHandRaised(false);
+            setHandRaisedAt(null);
+            setMediaNotice('Your raised hand was lowered by the group host.');
+            syncTrackAndPresence(
+              mutedRef.current,
+              cameraOffRef.current,
+              presentingRef.current,
+              false,
+              null
+            );
+          }
+        })
         .on('broadcast', { event: 'signal' }, async ({ payload }) => {
           const sig = payload as SignalPayload;
           if (!sig || !('type' in sig)) return;
@@ -644,6 +907,8 @@ export function GroupCallModal({
                       muted: sig.muted,
                       cameraOff: sig.cameraOff,
                       presenting: Boolean(sig.presenting),
+                      handRaised: Boolean(sig.handRaised),
+                      handRaisedAt: typeof sig.handRaisedAt === 'number' ? sig.handRaisedAt : null,
                     },
                   }
                 : prev
@@ -662,6 +927,8 @@ export function GroupCallModal({
                 muted: sig.muted,
                 cameraOff: sig.cameraOff,
                 presenting: Boolean(sig.presenting),
+                handRaised: Boolean(sig.handRaised),
+                handRaisedAt: typeof sig.handRaisedAt === 'number' ? sig.handRaisedAt : null,
               },
             }));
             if (currentUserId < sig.from && !pcsRef.current.has(sig.from)) {
@@ -738,6 +1005,8 @@ export function GroupCallModal({
               muted: !audioExists || mutedRef.current,
               cameraOff: voiceOnly || !videoExists || cameraOffRef.current,
               presenting: presentingRef.current,
+              handRaised: handRaisedRef.current,
+              handRaisedAt: handRaisedAtRef.current,
             } satisfies CallPresenceMeta);
 
             sendSignal({
@@ -747,6 +1016,8 @@ export function GroupCallModal({
               muted: !audioExists || mutedRef.current,
               cameraOff: voiceOnly || !videoExists || cameraOffRef.current,
               presenting: presentingRef.current,
+              handRaised: handRaisedRef.current,
+              handRaisedAt: handRaisedAtRef.current,
             });
           }
         });
@@ -912,23 +1183,83 @@ export function GroupCallModal({
   const toggleMute = () => {
     const stream = localStreamRef.current;
     if (!stream || stream.getAudioTracks().length === 0) return;
+    if (muted && hostMuteLocked) {
+      setMediaNotice('Muted by group host — wait for the host to allow microphones.');
+      return;
+    }
     const nextMuted = !muted;
     stream.getAudioTracks().forEach((track) => {
       track.enabled = !nextMuted;
     });
+    mutedRef.current = nextMuted;
     setMuted(nextMuted);
+    if (!nextMuted) {
+      setUnmutePromptOpen(false);
+    }
     syncTrackAndPresence(nextMuted, cameraOff, presentingRef.current);
+  };
+
+  const handleUnmuteNow = () => {
+    const stream = localStreamRef.current;
+    if (!stream || stream.getAudioTracks().length === 0) return;
+    stream.getAudioTracks().forEach((track) => {
+      track.enabled = true;
+    });
+    mutedRef.current = false;
+    setHostMuteLocked(false);
+    setMuted(false);
+    setUnmutePromptOpen(false);
+    setMediaNotice('');
+    syncTrackAndPresence(false, cameraOffRef.current, presentingRef.current);
   };
 
   const toggleCamera = () => {
     const stream = localStreamRef.current;
     if (!stream || stream.getVideoTracks().length === 0) return;
+    if (cameraOff && hostCameraLocked) {
+      setMediaNotice('Camera disabled by group host — wait for the host to allow cameras.');
+      return;
+    }
     const nextCameraOff = !cameraOff;
     stream.getVideoTracks().forEach((track) => {
       track.enabled = !nextCameraOff;
     });
+    cameraOffRef.current = nextCameraOff;
     setCameraOff(nextCameraOff);
+    if (!nextCameraOff) {
+      setCameraPromptOpen(false);
+    }
     syncTrackAndPresence(muted, nextCameraOff, presentingRef.current);
+  };
+
+  const handleTurnCameraOnNow = () => {
+    const stream = localStreamRef.current;
+    if (!stream || stream.getVideoTracks().length === 0) return;
+    stream.getVideoTracks().forEach((track) => {
+      track.enabled = true;
+    });
+    cameraOffRef.current = false;
+    setHostCameraLocked(false);
+    setCameraOff(false);
+    setCameraPromptOpen(false);
+    setMediaNotice('');
+    syncTrackAndPresence(mutedRef.current, false, presentingRef.current);
+  };
+
+  const toggleHandRaise = () => {
+    const nextRaised = !handRaised;
+    const nextRaisedAt = nextRaised ? Date.now() : null;
+    handRaisedRef.current = nextRaised;
+    handRaisedAtRef.current = nextRaisedAt;
+    setHandRaised(nextRaised);
+    setHandRaisedAt(nextRaisedAt);
+    syncTrackAndPresence(
+      mutedRef.current,
+      cameraOffRef.current,
+      presentingRef.current,
+      nextRaised,
+      nextRaisedAt
+    );
   };
 
   const handleCopyCallLink = async () => {
@@ -957,6 +1288,22 @@ export function GroupCallModal({
     };
     setChatMessages((prev) => [...prev, msg]);
     setChatInput('');
+    setChatPickerTab('');
+    sendChatBroadcast(msg);
+  };
+
+  const handleSendChatSticker = (stickerId: string) => {
+    setChatError('');
+    const msg: CallChatMessage = {
+      id: crypto.randomUUID(),
+      from: currentUserId,
+      displayName: currentUserDisplayName,
+      kind: 'text',
+      text: encodeStickerReply(stickerId),
+      createdAt: new Date().toISOString(),
+    };
+    setChatMessages((prev) => [...prev, msg]);
+    setChatPickerTab('');
     sendChatBroadcast(msg);
   };
 
@@ -1021,6 +1368,41 @@ export function GroupCallModal({
     ? resolveParticipant(activeRemotePresenterId)
     : undefined;
 
+  const sortedParticipantTiles = useMemo(() => {
+    const list: {
+      userId: string;
+      isLocal: boolean;
+      handRaised: boolean;
+      handRaisedAt: number | null;
+    }[] = [
+      {
+        userId: currentUserId,
+        isLocal: true,
+        handRaised,
+        handRaisedAt,
+      },
+      ...remotePeerIds.map((pid) => ({
+        userId: pid,
+        isLocal: false,
+        handRaised: Boolean(peers[pid]?.handRaised),
+        handRaisedAt: peers[pid]?.handRaisedAt ?? null,
+      })),
+    ];
+
+    list.sort((a, b) => {
+      if (a.handRaised !== b.handRaised) return a.handRaised ? -1 : 1;
+      if (a.handRaised && b.handRaised) {
+        return (a.handRaisedAt ?? Number.MAX_SAFE_INTEGER) - (b.handRaisedAt ?? Number.MAX_SAFE_INTEGER);
+      }
+      if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
+      return 0;
+    });
+
+    return list;
+  }, [currentUserId, handRaised, handRaisedAt, remotePeerIds, peers]);
+
+  const raisedHandCount = sortedParticipantTiles.filter((p) => p.handRaised).length;
+
   return (
     <div
       className="group-lightbox-backdrop"
@@ -1046,6 +1428,11 @@ export function GroupCallModal({
             </span>
           </div>
           <div className="group-meeting-modal-actions">
+            {isHostModerator && raisedHandCount > 0 && (
+              <span className="webrtc-raised-counter" title={`${raisedHandCount} participant(s) raised hand`}>
+                <Hand size={12} /> {raisedHandCount} Hand Raised
+              </span>
+            )}
             <button type="button" className="share-chip" onClick={() => void handleCopyCallLink()}>
               {copiedLink ? <Check size={12} /> : <Copy size={12} />}{' '}
               {copiedLink ? 'Copied Call Link' : 'Copy Call Link'}
@@ -1060,6 +1447,87 @@ export function GroupCallModal({
             </button>
           </div>
         </div>
+
+        {isHostModerator && (
+          <div className="webrtc-host-bar" role="region" aria-label="Host moderation controls">
+            <span className="webrtc-host-label">
+              <Shield size={12} /> Host Controls
+            </span>
+            <div className="webrtc-host-btns">
+              <button
+                type="button"
+                className="share-chip webrtc-host-btn"
+                onClick={() => sendHostControl('all', 'mute-mic')}
+              >
+                <MicOff size={12} /> Mute All Mics
+              </button>
+              <button
+                type="button"
+                className="share-chip webrtc-host-btn"
+                onClick={() => sendHostControl('all', 'allow-mic')}
+              >
+                <Mic size={12} /> Allow All Mics
+              </button>
+              {!voiceOnly && (
+                <>
+                  <button
+                    type="button"
+                    className="share-chip webrtc-host-btn"
+                    onClick={() => sendHostControl('all', 'disable-camera')}
+                  >
+                    <VideoOff size={12} /> Turn Off All Cameras
+                  </button>
+                  <button
+                    type="button"
+                    className="share-chip webrtc-host-btn"
+                    onClick={() => sendHostControl('all', 'allow-camera')}
+                  >
+                    <Video size={12} /> Allow Cameras
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {(unmutePromptOpen || cameraPromptOpen) && (
+          <div className="webrtc-host-prompt" role="alert">
+            <div className="webrtc-host-prompt-text">
+              {unmutePromptOpen && (
+                <span>
+                  <Mic size={13} /> Host invited you to unmute your microphone.
+                </span>
+              )}
+              {cameraPromptOpen && (
+                <span>
+                  <Video size={13} /> Host invited you to turn your camera on.
+                </span>
+              )}
+            </div>
+            <div className="webrtc-host-prompt-actions">
+              {unmutePromptOpen && (
+                <button type="button" className="button button-dark" onClick={handleUnmuteNow}>
+                  <Mic size={12} /> Unmute Now
+                </button>
+              )}
+              {cameraPromptOpen && (
+                <button type="button" className="button button-dark" onClick={handleTurnCameraOnNow}>
+                  <Video size={12} /> Turn Camera On
+                </button>
+              )}
+              <button
+                type="button"
+                className="share-chip"
+                onClick={() => {
+                  setUnmutePromptOpen(false);
+                  setCameraPromptOpen(false);
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
 
         {mediaNotice && (
           <div className="webrtc-call-notice" role="status">
@@ -1088,46 +1556,56 @@ export function GroupCallModal({
                       : activePresenterParticipant?.avatarSrc || undefined
                   }
                   isLocal={isLocalPresentingStage}
-                  muted={
-                    isLocalPresentingStage ? muted : Boolean(activePresenterMeta?.muted)
-                  }
+                  muted={isLocalPresentingStage ? muted : Boolean(activePresenterMeta?.muted)}
                   cameraOff={false}
                   speaking={Boolean(speakingIds[activePresenterId])}
                   voiceOnly={false}
                   presenting
+                  handRaised={
+                    isLocalPresentingStage ? handRaised : Boolean(activePresenterMeta?.handRaised)
+                  }
                   isPresentationStage
                 />
               </div>
             )}
 
             <div className={`webrtc-grid ${activePresenterId ? 'compact-strip' : ''}`}>
-              <StreamMediaTile
-                stream={presenting && screenStream ? screenStream : localStream}
-                displayName={currentUserDisplayName}
-                avatarUrl={currentUserAvatarUrl}
-                isLocal
-                muted={muted}
-                cameraOff={cameraOff}
-                speaking={Boolean(speakingIds[currentUserId])}
-                voiceOnly={voiceOnly}
-                presenting={presenting}
-              />
+              {sortedParticipantTiles.map((entry) => {
+                if (entry.isLocal) {
+                  return (
+                    <StreamMediaTile
+                      key={currentUserId}
+                      stream={presenting && screenStream ? screenStream : localStream}
+                      displayName={currentUserDisplayName}
+                      avatarUrl={currentUserAvatarUrl}
+                      isLocal
+                      muted={muted}
+                      cameraOff={cameraOff}
+                      speaking={Boolean(speakingIds[currentUserId])}
+                      voiceOnly={voiceOnly}
+                      presenting={presenting}
+                      handRaised={handRaised}
+                    />
+                  );
+                }
 
-              {remotePeerIds.map((peerId) => {
-                const meta = peers[peerId];
-                const info = resolveParticipant(peerId);
+                const meta = peers[entry.userId];
+                const info = resolveParticipant(entry.userId);
                 return (
                   <StreamMediaTile
-                    key={peerId}
-                    stream={remoteStreams[peerId] ?? null}
+                    key={entry.userId}
+                    stream={remoteStreams[entry.userId] ?? null}
                     displayName={meta?.displayName || info.label}
                     avatarUrl={info.avatarSrc || undefined}
                     isLocal={false}
                     muted={Boolean(meta?.muted)}
                     cameraOff={voiceOnly || Boolean(meta?.cameraOff)}
-                    speaking={Boolean(speakingIds[peerId])}
+                    speaking={Boolean(speakingIds[entry.userId])}
                     voiceOnly={voiceOnly}
                     presenting={Boolean(meta?.presenting)}
+                    handRaised={Boolean(meta?.handRaised)}
+                    canHostModerate={isHostModerator}
+                    onHostAction={(action) => sendHostControl(entry.userId, action)}
                   />
                 );
               })}
@@ -1151,12 +1629,36 @@ export function GroupCallModal({
               <div className="webrtc-chat-messages">
                 {chatMessages.length === 0 ? (
                   <p className="webrtc-chat-empty">
-                    Share notes, links, presentation PDFs, slides, photos, or spreadsheets live with everyone in this call.
+                    Share notes, links, emojis, stickers, presentation PDFs, photos, or spreadsheets live with everyone in this call.
                   </p>
                 ) : (
                   chatMessages.map((msg) => {
                     const isSelf = msg.from === currentUserId;
                     if (msg.kind === 'text') {
+                      const sticker = parseStickerReply(msg.text);
+                      if (sticker) {
+                        return (
+                          <div className={`webrtc-chat-bubble ${isSelf ? 'self' : ''}`} key={msg.id}>
+                            <div className="webrtc-chat-meta">
+                              <strong>{isSelf ? 'You' : msg.displayName}</strong>
+                              <span>{formatChatTime(msg.createdAt)}</span>
+                            </div>
+                            <div
+                              className="styled-sticker-card"
+                              style={{
+                                background: `linear-gradient(135deg, ${sticker.bgStart}, ${sticker.bgEnd})`,
+                              }}
+                            >
+                              <span style={{ fontSize: 22 }}>{sticker.emoji}</span>
+                              <div>
+                                <strong>{sticker.label}</strong>
+                                <span style={{ color: sticker.accent }}>LIVE CALL STICKER</span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+
                       const scan = inspectSuspiciousLinks(msg.text);
                       return (
                         <div className={`webrtc-chat-bubble ${isSelf ? 'self' : ''}`} key={msg.id}>
@@ -1268,6 +1770,56 @@ export function GroupCallModal({
                 </div>
               )}
 
+              {chatPickerTab === 'emoji' && (
+                <div className="webrtc-chat-picker">
+                  <div className="webrtc-chat-picker-head">
+                    <span>Insert Emoji</span>
+                    <button type="button" className="share-chip" onClick={() => setChatPickerTab('')}>
+                      Close
+                    </button>
+                  </div>
+                  <div className="emoji-picker-grid">
+                    {GROUP_EMOJIS.map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        className="emoji-picker-btn"
+                        onClick={() =>
+                          insertEmojiAtCursor(chatInputRef.current, chatInput, em, setChatInput)
+                        }
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {chatPickerTab === 'sticker' && (
+                <div className="webrtc-chat-picker">
+                  <div className="webrtc-chat-picker-head">
+                    <span>Send Reaction Sticker</span>
+                    <button type="button" className="share-chip" onClick={() => setChatPickerTab('')}>
+                      Close
+                    </button>
+                  </div>
+                  <div className="webrtc-sticker-grid">
+                    {STICKER_BADGES.map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        className="sticker-picker-card"
+                        style={{ background: `linear-gradient(135deg, ${st.bgStart}, ${st.bgEnd})` }}
+                        onClick={() => handleSendChatSticker(st.id)}
+                      >
+                        <span className="sticker-picker-emoji">{st.emoji}</span>
+                        <strong>{st.label}</strong>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <form className="webrtc-chat-compose" onSubmit={handleSendChatText}>
                 <input
                   ref={chatFileInputRef}
@@ -1285,7 +1837,26 @@ export function GroupCallModal({
                 >
                   {uploadingChatFile ? <FileText size={14} /> : <Paperclip size={14} />}
                 </button>
+                <button
+                  type="button"
+                  className={`share-chip webrtc-attach-btn ${chatPickerTab === 'emoji' ? 'active' : ''}`}
+                  title="Insert emoji"
+                  aria-label="Emoji picker"
+                  onClick={() => setChatPickerTab((prev) => (prev === 'emoji' ? '' : 'emoji'))}
+                >
+                  <Smile size={14} />
+                </button>
+                <button
+                  type="button"
+                  className={`share-chip webrtc-attach-btn ${chatPickerTab === 'sticker' ? 'active' : ''}`}
+                  title="Send celebration sticker card"
+                  aria-label="Sticker picker"
+                  onClick={() => setChatPickerTab((prev) => (prev === 'sticker' ? '' : 'sticker'))}
+                >
+                  <Sparkles size={14} />
+                </button>
                 <input
+                  ref={chatInputRef}
                   type="text"
                   placeholder={uploadingChatFile ? 'Uploading file...' : 'Message call or drop link...'}
                   value={chatInput}
@@ -1329,6 +1900,15 @@ export function GroupCallModal({
 
           <button
             type="button"
+            className={`share-chip webrtc-ctrl-btn ${handRaised ? 'is-hand-raised' : ''}`}
+            onClick={toggleHandRaise}
+          >
+            <Hand size={14} />
+            {handRaised ? 'Lower Hand' : 'Raise Hand'}
+          </button>
+
+          <button
+            type="button"
             className={`share-chip webrtc-ctrl-btn ${presenting ? 'is-presenting' : ''}`}
             onClick={() => void toggleScreenShare()}
           >
@@ -1350,7 +1930,7 @@ export function GroupCallModal({
             <Phone size={14} /> Leave Call
           </button>
 
-          {isOwnerOrHost && (
+          {isHostModerator && (
             <button
               type="button"
               className="remove-photo danger webrtc-end-btn"

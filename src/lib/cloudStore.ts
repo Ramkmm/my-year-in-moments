@@ -1308,7 +1308,8 @@ function normalizeGroupMeetingRow(raw: Record<string, unknown>): GroupMeetingRow
   return {
     id: String(raw.id ?? ''),
     group_id: String(raw.group_id ?? ''),
-    host_id: String(raw.host_id ?? raw.created_by ?? raw.user_id ?? ''),
+    host_id: String(raw.host_id ?? raw.started_by ?? raw.created_by ?? raw.user_id ?? ''),
+    started_by: typeof raw.started_by === 'string' ? raw.started_by : null,
     mode,
     room_slug: String(raw.room_slug ?? ''),
     title: typeof raw.title === 'string' ? raw.title : null,
@@ -1591,6 +1592,152 @@ export async function fetchGroupMembers(groupId: string): Promise<{
   }
 }
 
+async function uploadGroupMomentAttachments(
+  userId: string,
+  groupId: string,
+  momentId: string,
+  files: File[],
+  startSortOrder = 0
+): Promise<GroupMomentPhotoRow[]> {
+  const supabase = requireSupabase();
+  const photos: GroupMomentPhotoRow[] = [];
+  const uploadedPaths: string[] = [];
+  const insertedPhotoIds: string[] = [];
+
+  try {
+    for (let idx = 0; idx < files.length; idx++) {
+      const file = files[idx];
+      const buffer = await file.arrayBuffer();
+      const mimeType = inferMimeType(file);
+      const blob = new Blob([buffer], { type: mimeType });
+      const ext = extensionForMime(mimeType, file.name);
+      const safeBase =
+        file.name
+          .replace(/[^a-zA-Z0-9._-]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 64) || `${crypto.randomUUID()}.${ext}`;
+      const storagePath = `groups/${groupId}/moments/${momentId}/${crypto.randomUUID().slice(0, 8)}-${safeBase}`;
+      const sortOrder = startSortOrder + idx;
+
+      const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
+        contentType: mimeType,
+        upsert: false,
+      });
+
+      if (uploadErr) {
+        throw new Error(formatCloudError(uploadErr, 'upload'));
+      }
+      uploadedPaths.push(storagePath);
+
+      const photoPayloads: Record<string, unknown>[] = [
+        {
+          moment_id: momentId,
+          group_id: groupId,
+          owner_id: userId,
+          storage_path: storagePath,
+          mime_type: mimeType,
+          size_bytes: blob.size,
+          caption: file.name || null,
+          sort_order: sortOrder,
+        },
+        {
+          moment_id: momentId,
+          owner_id: userId,
+          storage_path: storagePath,
+          mime_type: mimeType,
+          size_bytes: blob.size,
+          caption: file.name || null,
+          sort_order: sortOrder,
+        },
+        {
+          moment_id: momentId,
+          uploaded_by: userId,
+          storage_path: storagePath,
+          mime_type: mimeType,
+          size_bytes: blob.size,
+          caption: file.name || null,
+          sort_order: sortOrder,
+        },
+        {
+          moment_id: momentId,
+          storage_path: storagePath,
+          mime_type: mimeType,
+          size_bytes: blob.size,
+          sort_order: sortOrder,
+        },
+      ];
+
+      let createdPhotoRaw: Record<string, unknown> | null = null;
+      let lastPhotoErr: unknown = null;
+
+      for (const payload of photoPayloads) {
+        const res = await supabase
+          .from('group_moment_photos')
+          .insert(payload)
+          .select('*')
+          .single<Record<string, unknown>>();
+        if (!res.error && res.data) {
+          createdPhotoRaw = res.data;
+          break;
+        }
+        lastPhotoErr = res.error;
+        if (!isMissingColumnError(res.error)) {
+          break;
+        }
+      }
+
+      if (!createdPhotoRaw) {
+        throw new Error(formatCloudError(lastPhotoErr, 'upload'));
+      }
+
+      const photoRow = normalizeGroupMomentPhotoRow(createdPhotoRaw);
+      insertedPhotoIds.push(photoRow.id);
+      photos.push(photoRow);
+    }
+
+    return photos;
+  } catch (err) {
+    if (insertedPhotoIds.length > 0) {
+      await supabase.from('group_moment_photos').delete().in('id', insertedPhotoIds);
+    }
+    if (uploadedPaths.length > 0) {
+      await supabase.storage.from(BUCKET).remove(uploadedPaths).catch(() => {});
+    }
+    throw err;
+  }
+}
+
+export async function addGroupMomentAttachments(
+  userId: string,
+  groupId: string,
+  momentId: string,
+  files: File[],
+  startSortOrder = 0
+): Promise<GroupMomentPhotoRow[]> {
+  for (const f of files) {
+    if (f.size > MAX_GROUP_ATTACHMENT_BYTES) {
+      throw new Error(`"${f.name}" exceeds the 50 MB per-file limit (${formatBytes(f.size)}).`);
+    }
+  }
+  if (files.length === 0) return [];
+  return uploadGroupMomentAttachments(userId, groupId, momentId, files, startSortOrder);
+}
+
+export async function deleteGroupMomentAttachment(photo: GroupMomentPhotoRow): Promise<void> {
+  const supabase = requireSupabase();
+  const { error: phErr } = await supabase.from('group_moment_photos').delete().eq('id', photo.id);
+  if (phErr) throw new Error(formatCloudError(phErr, 'group'));
+
+  const { data: remaining } = await supabase
+    .from('group_moment_photos')
+    .select('id')
+    .eq('storage_path', photo.storage_path)
+    .limit(1);
+  if (!remaining || remaining.length === 0) {
+    await supabase.storage.from(BUCKET).remove([photo.storage_path]).catch(() => {});
+  }
+}
+
 export async function createGroupMoment(
   userId: string,
   groupId: string,
@@ -1651,107 +1798,14 @@ export async function createGroupMoment(
   }
 
   const moment = normalizeGroupMomentRow(createdMomentRaw);
-  const photos: GroupMomentPhotoRow[] = [];
-  const uploadedPaths: string[] = [];
-  const insertedPhotoIds: string[] = [];
 
   try {
-    for (let idx = 0; idx < files.length; idx++) {
-      const file = files[idx];
-      const buffer = await file.arrayBuffer();
-      const mimeType = inferMimeType(file);
-      const blob = new Blob([buffer], { type: mimeType });
-      const ext = extensionForMime(mimeType, file.name);
-      const uniqueName = `${crypto.randomUUID()}.${ext}`;
-      const storagePath = `groups/${groupId}/moments/${moment.id}/${uniqueName}`;
-
-      const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
-        contentType: mimeType,
-        upsert: false,
-      });
-
-      if (uploadErr) {
-        throw new Error(formatCloudError(uploadErr, 'upload'));
-      }
-      uploadedPaths.push(storagePath);
-
-      const photoPayloads: Record<string, unknown>[] = [
-        {
-          moment_id: moment.id,
-          group_id: groupId,
-          owner_id: userId,
-          storage_path: storagePath,
-          mime_type: mimeType,
-          size_bytes: blob.size,
-          caption: file.name || null,
-          sort_order: idx,
-        },
-        {
-          moment_id: moment.id,
-          owner_id: userId,
-          storage_path: storagePath,
-          mime_type: mimeType,
-          size_bytes: blob.size,
-          caption: file.name || null,
-          sort_order: idx,
-        },
-        {
-          moment_id: moment.id,
-          uploaded_by: userId,
-          storage_path: storagePath,
-          mime_type: mimeType,
-          size_bytes: blob.size,
-          caption: file.name || null,
-          sort_order: idx,
-        },
-        {
-          moment_id: moment.id,
-          storage_path: storagePath,
-          mime_type: mimeType,
-          size_bytes: blob.size,
-          sort_order: idx,
-        },
-      ];
-
-      let createdPhotoRaw: Record<string, unknown> | null = null;
-      let lastPhotoErr: unknown = null;
-
-      for (const payload of photoPayloads) {
-        const res = await supabase
-          .from('group_moment_photos')
-          .insert(payload)
-          .select('*')
-          .single<Record<string, unknown>>();
-        if (!res.error && res.data) {
-          createdPhotoRaw = res.data;
-          break;
-        }
-        lastPhotoErr = res.error;
-        if (!isMissingColumnError(res.error)) {
-          break;
-        }
-      }
-
-      if (!createdPhotoRaw) {
-        throw new Error(formatCloudError(lastPhotoErr, 'upload'));
-      }
-
-      const photoRow = normalizeGroupMomentPhotoRow(createdPhotoRaw);
-      insertedPhotoIds.push(photoRow.id);
-      photos.push(photoRow);
-    }
+    const photos = await uploadGroupMomentAttachments(userId, groupId, moment.id, files, 0);
+    return { moment, photos, replies: [] };
   } catch (err) {
-    if (insertedPhotoIds.length > 0) {
-      await supabase.from('group_moment_photos').delete().in('id', insertedPhotoIds);
-    }
-    if (uploadedPaths.length > 0) {
-      await supabase.storage.from(BUCKET).remove(uploadedPaths).catch(() => {});
-    }
     await supabase.from('group_moments').delete().eq('id', moment.id);
     throw err;
   }
-
-  return { moment, photos, replies: [] };
 }
 
 export async function uploadCallSharedFile(

@@ -40,6 +40,7 @@ import {
 } from 'lucide-react';
 import {
   acceptGroupInvite,
+  addGroupMomentAttachments,
   blockGroupMember,
   buildGroupMeetingShareUrl,
   createGroupInvite,
@@ -48,6 +49,7 @@ import {
   createGroupMomentReply,
   createPrivateGroup,
   deleteGroupMoment,
+  deleteGroupMomentAttachment,
   deleteGroupMomentReply,
   endGroupMeeting,
   fetchActiveGroupMeetings,
@@ -91,6 +93,7 @@ import {
   GROUP_CATEGORIES,
   MAX_GROUP_ATTACHMENT_BYTES,
   REPORT_REASON_PRESETS,
+  attachmentBadgeLabel,
   categoryLabel,
   formatBytes,
   getAttachmentKind,
@@ -104,6 +107,7 @@ import {
   type GroupMeetingMode,
   type GroupMeetingRow,
   type GroupMemberProfile,
+  type GroupMomentPhotoRow,
   type GroupMomentRow,
   type GroupMomentWithPhotos,
   type GroupOccasionToday,
@@ -320,6 +324,9 @@ export function GroupsModal({
   const [editMomentDate, setEditMomentDate] = useState<string>('');
   const [editMomentLocation, setEditMomentLocation] = useState<string>('');
   const [editMomentStory, setEditMomentStory] = useState<string>('');
+  const [editAttachments, setEditAttachments] = useState<QueuedAttachment[]>([]);
+  const editAttachmentsRef = useRef<QueuedAttachment[]>([]);
+  const [removingEditPhotoId, setRemovingEditPhotoId] = useState<string>('');
   const [savingMomentEdit, setSavingMomentEdit] = useState<boolean>(false);
   const [repostingMomentId, setRepostingMomentId] = useState<string>('');
   const [regeneratingCommonCode, setRegeneratingCommonCode] = useState<boolean>(false);
@@ -348,8 +355,15 @@ export function GroupsModal({
   }, [momentAttachments]);
 
   useEffect(() => {
+    editAttachmentsRef.current = editAttachments;
+  }, [editAttachments]);
+
+  useEffect(() => {
     return () => {
       attachmentsRef.current.forEach((a) => {
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      });
+      editAttachmentsRef.current.forEach((a) => {
         if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
       });
     };
@@ -1030,9 +1044,19 @@ export function GroupsModal({
     }
   };
 
+  const clearEditQueuedAttachments = () => {
+    setEditAttachments((prev) => {
+      prev.forEach((item) => {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      });
+      return [];
+    });
+  };
+
   const startEditingMoment = (moment: GroupMomentRow) => {
     setError('');
     setNotice('');
+    clearEditQueuedAttachments();
     setEditingMomentId(moment.id);
     setEditMomentTitle(moment.title);
     setEditMomentCategory(moment.category);
@@ -1041,11 +1065,76 @@ export function GroupsModal({
     setEditMomentStory(moment.story ?? '');
   };
 
-  const handleSaveMomentEdit = async (e: FormEvent, moment: GroupMomentRow) => {
-    e.preventDefault();
+  const cancelEditingMoment = () => {
+    clearEditQueuedAttachments();
+    setEditingMomentId('');
+  };
+
+  const handlePickEditFiles = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setError('');
+    const nextItems: QueuedAttachment[] = [];
+    for (const file of Array.from(fileList)) {
+      if (!isSupportedGroupAttachment(file)) {
+        setError(`"${file.name}" is not a supported image, MP4 video, PDF, Word, or Excel file.`);
+        continue;
+      }
+      if (file.size > MAX_GROUP_ATTACHMENT_BYTES) {
+        setError(`"${file.name}" exceeds the 50 MB per-file limit (${formatBytes(file.size)}).`);
+        continue;
+      }
+      const kind = getAttachmentKind(file.type, file.name);
+      const previewUrl = kind === 'image' ? URL.createObjectURL(file) : '';
+      nextItems.push({ id: crypto.randomUUID(), file, previewUrl, kind });
+    }
+    if (nextItems.length > 0) {
+      setEditAttachments((prev) => [...prev, ...nextItems]);
+    }
+  };
+
+  const removeQueuedEditAttachment = (id: string) => {
+    setEditAttachments((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((item) => item.id !== id);
+    });
+  };
+
+  const handleRemoveExistingEditAttachment = async (photo: GroupMomentPhotoRow) => {
     if (!selectedGroup) return;
-    if (!editMomentTitle.trim() && !editMomentStory.trim()) {
-      setError('Add a title or memory text before saving.');
+    setError('');
+    setNotice('');
+    setRemovingEditPhotoId(photo.id);
+    try {
+      await deleteGroupMomentAttachment(photo);
+      setGroupMoments((prev) =>
+        prev.map((item) =>
+          item.moment.id === photo.moment_id
+            ? { ...item, photos: item.photos.filter((p) => p.id !== photo.id) }
+            : item
+        )
+      );
+      setNotice('Removed attachment from moment.');
+      await loadDetails(selectedGroup.id, isSelectedExactOwner, true);
+      onStorageChanged?.();
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setRemovingEditPhotoId('');
+    }
+  };
+
+  const handleSaveMomentEdit = async (e: FormEvent, item: GroupMomentWithPhotos) => {
+    e.preventDefault();
+    const { moment, photos: existingPhotos } = item;
+    if (!selectedGroup) return;
+    if (
+      !editMomentTitle.trim() &&
+      !editMomentStory.trim() &&
+      existingPhotos.length === 0 &&
+      editAttachments.length === 0
+    ) {
+      setError('Add a title, memory text, or attachment before saving.');
       return;
     }
     setError('');
@@ -1059,11 +1148,24 @@ export function GroupsModal({
         locationName: editMomentLocation,
         happenedOn: editMomentDate,
       });
+      if (editAttachments.length > 0) {
+        const nextSortStart =
+          existingPhotos.reduce((max, ph) => Math.max(max, Number(ph.sort_order ?? 0)), -1) + 1;
+        await addGroupMomentAttachments(
+          userId,
+          selectedGroup.id,
+          moment.id,
+          editAttachments.map((a) => a.file),
+          nextSortStart
+        );
+      }
+      clearEditQueuedAttachments();
       setEditingMomentId('');
       setNotice('Updated group moment.');
       await loadDetails(selectedGroup.id, isSelectedExactOwner);
+      onStorageChanged?.();
     } catch (err) {
-      setError(formatCloudError(err, 'group'));
+      setError(formatCloudError(err, 'upload'));
     } finally {
       setSavingMomentEdit(false);
     }
@@ -1075,11 +1177,24 @@ export function GroupsModal({
     setNotice('');
     setRepostingMomentId(item.moment.id);
     try {
+      let combinedPhotos = item.photos;
+      if (useEditDraft && editAttachments.length > 0) {
+        const nextSortStart =
+          item.photos.reduce((max, ph) => Math.max(max, Number(ph.sort_order ?? 0)), -1) + 1;
+        const addedPhotos = await addGroupMomentAttachments(
+          userId,
+          selectedGroup.id,
+          item.moment.id,
+          editAttachments.map((a) => a.file),
+          nextSortStart
+        );
+        combinedPhotos = [...item.photos, ...addedPhotos];
+      }
       await repostGroupMoment(
         userId,
         selectedGroup.id,
         item.moment,
-        item.photos,
+        combinedPhotos,
         useEditDraft
           ? {
               title: editMomentTitle,
@@ -1090,9 +1205,11 @@ export function GroupsModal({
             }
           : undefined
       );
+      clearEditQueuedAttachments();
       setEditingMomentId('');
       setNotice('Reposted moment to top of Group Moments.');
       await loadDetails(selectedGroup.id, isSelectedExactOwner);
+      onStorageChanged?.();
     } catch (err) {
       setError(formatCloudError(err, 'group'));
     } finally {
@@ -2247,10 +2364,10 @@ export function GroupsModal({
                                 <span>MP4</span>
                               </div>
                             )}
-                            {att.kind === 'pdf' && (
+                            {att.kind !== 'image' && att.kind !== 'video' && (
                               <div className="group-queued-badge">
                                 <FileText size={18} />
-                                <span>PDF</span>
+                                <span>{attachmentBadgeLabel(att.kind)}</span>
                               </div>
                             )}
                             <div className="group-queued-meta">
@@ -2274,11 +2391,11 @@ export function GroupsModal({
                         <Upload size={13} />{' '}
                         {momentAttachments.length > 0
                           ? `Add more files (${momentAttachments.length} selected)`
-                          : 'Attach photos, MP4, or PDF (max 50 MB each)'}
+                          : 'Attach photos, MP4, PDF, Word, or Excel (max 50 MB each)'}
                         <input
                           type="file"
                           multiple
-                          accept="image/*,video/mp4,application/pdf"
+                          accept="image/*,video/mp4,application/pdf,.doc,.docx,.xls,.xlsx"
                           onChange={(e) => {
                             const input = e.currentTarget;
                             handlePickMomentFiles(input.files);
@@ -2502,7 +2619,7 @@ export function GroupsModal({
                                     aria-label={`Edit ${moment.title}`}
                                     onClick={() =>
                                       editingMomentId === moment.id
-                                        ? setEditingMomentId('')
+                                        ? cancelEditingMoment()
                                         : startEditingMoment(moment)
                                     }
                                   >
@@ -2568,7 +2685,7 @@ export function GroupsModal({
                             {editingMomentId === moment.id && canDelete && (
                               <form
                                 className="group-moment-edit-form"
-                                onSubmit={(e) => void handleSaveMomentEdit(e, moment)}
+                                onSubmit={(e) => void handleSaveMomentEdit(e, item)}
                               >
                                 <div className="group-moment-row">
                                   <input
@@ -2612,6 +2729,91 @@ export function GroupsModal({
                                   value={editMomentStory}
                                   onChange={(e) => setEditMomentStory(e.target.value)}
                                 />
+
+                                <div className="group-edit-attachments-box">
+                                  <div className="group-edit-attachments-head">
+                                    <strong>Attachments ({photos.length + editAttachments.length})</strong>
+                                    <label className="upload-button">
+                                      <Upload size={12} /> Add photos, MP4, PDF, Word, or Excel
+                                      <input
+                                        type="file"
+                                        multiple
+                                        accept="image/*,video/mp4,application/pdf,.doc,.docx,.xls,.xlsx"
+                                        onChange={(e) => {
+                                          const input = e.currentTarget;
+                                          handlePickEditFiles(input.files);
+                                          input.value = '';
+                                        }}
+                                      />
+                                    </label>
+                                  </div>
+
+                                  {photos.length > 0 && (
+                                    <div className="group-edit-files-list">
+                                      {photos.map((att, idx) => {
+                                        const url = momentPhotoUrls[att.storage_path] ?? '';
+                                        const kind = getAttachmentKind(att.mime_type, att.storage_path);
+                                        const name = att.caption || `Attachment ${idx + 1}`;
+                                        return (
+                                          <div className="group-edit-file-row" key={att.id}>
+                                            <div className="group-edit-file-preview">
+                                              {kind === 'image' && url ? (
+                                                <img src={url} alt={name} />
+                                              ) : (
+                                                <span className="group-edit-file-badge">
+                                                  {attachmentBadgeLabel(kind)}
+                                                </span>
+                                              )}
+                                              <div className="group-edit-file-meta">
+                                                <strong title={name}>{name}</strong>
+                                                <span>{formatBytes(att.size_bytes)}</span>
+                                              </div>
+                                            </div>
+                                            <button
+                                              type="button"
+                                              className="remove-photo danger"
+                                              disabled={removingEditPhotoId === att.id}
+                                              onClick={() => void handleRemoveExistingEditAttachment(att)}
+                                            >
+                                              <Trash2 size={11} />{' '}
+                                              {removingEditPhotoId === att.id ? 'Removing...' : 'Remove'}
+                                            </button>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+
+                                  {editAttachments.length > 0 && (
+                                    <div className="group-queued-grid">
+                                      {editAttachments.map((att) => (
+                                        <div className="group-queued-item" key={att.id}>
+                                          {att.kind === 'image' ? (
+                                            <img src={att.previewUrl} alt={att.file.name} />
+                                          ) : (
+                                            <div className="group-queued-badge">
+                                              {att.kind === 'video' ? <Film size={18} /> : <FileText size={18} />}
+                                              <span>{attachmentBadgeLabel(att.kind)}</span>
+                                            </div>
+                                          )}
+                                          <div className="group-queued-meta">
+                                            <strong title={att.file.name}>{att.file.name}</strong>
+                                            <span>New · {formatBytes(att.file.size)}</span>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            className="group-queued-remove"
+                                            aria-label={`Remove ${att.file.name}`}
+                                            onClick={() => removeQueuedEditAttachment(att.id)}
+                                          >
+                                            <X size={12} />
+                                          </button>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+
                                 <div className="group-moment-edit-actions">
                                   <button
                                     type="submit"
@@ -2632,7 +2834,7 @@ export function GroupsModal({
                                   <button
                                     type="button"
                                     className="remove-photo"
-                                    onClick={() => setEditingMomentId('')}
+                                    onClick={cancelEditingMoment}
                                   >
                                     Cancel
                                   </button>
@@ -2706,31 +2908,37 @@ export function GroupsModal({
                                     );
                                   }
 
-                                  if (kind === 'pdf') {
+                                  if (kind !== 'image') {
+                                    const badge = attachmentBadgeLabel(kind);
+                                    const isPdf = kind === 'pdf';
                                     return (
                                       <div className="group-attachment-tile group-attachment-pdf-wrap" key={att.id}>
                                         <div className="group-pdf-info">
                                           <FileText size={16} />
-                                          <span>{att.caption || `Document ${idx + 1}.pdf`}</span>
+                                          <span>
+                                            <strong>{badge}</strong> · {att.caption || `Attachment ${idx + 1}`}
+                                          </span>
                                         </div>
                                         <div className="group-pdf-actions">
-                                          <button
-                                            type="button"
-                                            className="share-chip"
-                                            onClick={() =>
-                                              setLightboxState({ momentId: moment.id, attachmentIndex: idx })
-                                            }
-                                          >
-                                            <Maximize2 size={11} /> Preview
-                                          </button>
+                                          {isPdf && (
+                                            <button
+                                              type="button"
+                                              className="share-chip"
+                                              onClick={() =>
+                                                setLightboxState({ momentId: moment.id, attachmentIndex: idx })
+                                              }
+                                            >
+                                              <Maximize2 size={11} /> Preview
+                                            </button>
+                                          )}
                                           <a
                                             className="share-chip"
                                             href={url}
                                             target="_blank"
                                             rel="noopener noreferrer"
-                                            download={att.caption || 'document.pdf'}
+                                            download={att.caption || `attachment-${idx + 1}`}
                                           >
-                                            <Download size={11} /> PDF
+                                            <Download size={11} /> {badge}
                                           </a>
                                         </div>
                                       </div>
@@ -3356,6 +3564,24 @@ export function GroupsModal({
                         <ExternalLink size={14} /> Open / Download PDF
                       </a>
                     </div>
+                  ) : kind !== 'image' ? (
+                    <div className="group-lightbox-pdf-wrap" style={{ justifyContent: 'center', padding: 24 }}>
+                      <div className="group-pdf-info" style={{ color: '#fff', justifyContent: 'center' }}>
+                        <FileText size={28} />
+                        <span>
+                          <strong>{attachmentBadgeLabel(kind)}</strong> · {att.caption || lightboxItem.moment.title}
+                        </span>
+                      </div>
+                      <a
+                        className="button button-light"
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        download={att.caption || 'attachment'}
+                      >
+                        <Download size={14} /> Download {attachmentBadgeLabel(kind)}
+                      </a>
+                    </div>
                   ) : (
                     <img key={url} src={url} alt={att.caption || lightboxItem.moment.title} />
                   )}
@@ -3472,7 +3698,12 @@ export function GroupsModal({
           currentUserId={userId}
           currentUserDisplayName={profile.display_name || profile.email || 'You'}
           currentUserAvatarUrl={resolveAuthor(userId).avatarSrc}
-          isOwnerOrHost={joinedMeeting.host_id === userId || isSelectedExactOwner}
+          isGroupOwner={isSelectedExactOwner}
+          isOwnerOrHost={
+            joinedMeeting.host_id === userId ||
+            joinedMeeting.started_by === userId ||
+            isSelectedExactOwner
+          }
           resolveParticipant={resolveAuthor}
           onEndMeeting={handleEndMeeting}
           onLeave={() => setJoinedMeeting(null)}
