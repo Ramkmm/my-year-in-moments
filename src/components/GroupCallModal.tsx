@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import {
   Check,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -26,6 +27,7 @@ import {
 } from 'lucide-react';
 import {
   buildGroupMeetingShareUrl,
+  fetchMeetingMaxMinutes,
   inspectSuspiciousLinks,
   uploadCallSharedFile,
 } from '../lib/cloudStore';
@@ -104,7 +106,7 @@ type SignalPayload =
       handRaisedAt?: number | null;
     }
   | { type: 'leave'; from: string }
-  | { type: 'meeting-ended'; from: string };
+  | { type: 'meeting-ended'; from: string; reason?: string };
 
 type CallChatMessage =
   | {
@@ -127,6 +129,18 @@ type CallChatMessage =
       signedUrl: string;
       createdAt: string;
     };
+
+function formatCallDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}:${pad(minutes)}:${pad(seconds)}`;
+  }
+  return `${pad(minutes)}:${pad(seconds)}`;
+}
 
 function getInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -323,6 +337,7 @@ export function GroupCallModal({
   currentUserDisplayName,
   currentUserAvatarUrl,
   isGroupOwner = false,
+  maxCallMinutes = 60,
   resolveParticipant,
   onEndMeeting,
   onLeave,
@@ -334,9 +349,10 @@ export function GroupCallModal({
   currentUserDisplayName: string;
   currentUserAvatarUrl?: string;
   isGroupOwner?: boolean;
+  maxCallMinutes?: number;
   resolveParticipant: (userId: string) => { label: string; avatarSrc: string };
-  onEndMeeting: (meetingId: string) => Promise<void>;
-  onLeave: () => void;
+  onEndMeeting: (meetingId: string, reason?: string) => Promise<void>;
+  onLeave: (reason?: string) => void;
   onOpenMeetingLink?: (groupId: string, meetingId: string) => void;
 }) {
   const voiceOnly = meeting.mode === 'voice';
@@ -365,6 +381,10 @@ export function GroupCallModal({
   const [speakingIds, setSpeakingIds] = useState<Record<string, boolean>>({});
   const [ending, setEnding] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [effectiveMaxMinutes, setEffectiveMaxMinutes] = useState<number>(maxCallMinutes);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const fallbackStartMsRef = useRef<number>(Date.now());
+  const expiredHandledRef = useRef<boolean>(false);
 
   // Live chat, emoji/sticker & file sharing drawer state
   const [chatOpen, setChatOpen] = useState(false);
@@ -881,7 +901,11 @@ export function GroupCallModal({
           if (!sig || !('type' in sig)) return;
 
           if (sig.type === 'meeting-ended') {
-            onLeave();
+            const exitNotice =
+              sig.reason && sig.reason.toLowerCase().includes('limit')
+                ? 'This meeting reached its time limit and ended.'
+                : sig.reason || 'The host ended the meeting.';
+            onLeave(exitNotice);
             return;
           }
 
@@ -1347,6 +1371,74 @@ export function GroupCallModal({
     }
   };
 
+  // Sync database-driven max_call_minutes and tick countdown timer every second
+  useEffect(() => {
+    setEffectiveMaxMinutes(maxCallMinutes);
+    let cancelled = false;
+    void fetchMeetingMaxMinutes(meeting.started_by || meeting.host_id).then((mins) => {
+      if (!cancelled) {
+        setEffectiveMaxMinutes(mins);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [meeting.id, meeting.started_by, meeting.host_id, maxCallMinutes]);
+
+  useEffect(() => {
+    expiredHandledRef.current = false;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [meeting.id]);
+
+  const parsedStartedMs = new Date(meeting.started_at || meeting.created_at).getTime();
+  const startedAtMs = Number.isNaN(parsedStartedMs) ? fallbackStartMsRef.current : parsedStartedMs;
+  const hasCallLimit = effectiveMaxMinutes > 0;
+  const endsAtMs = hasCallLimit ? startedAtMs + effectiveMaxMinutes * 60_000 : 0;
+  const remainingMs = hasCallLimit ? Math.max(0, endsAtMs - nowMs) : 0;
+  const elapsedMs = Math.max(0, nowMs - startedAtMs);
+  const isTimerWarning = hasCallLimit && remainingMs > 0 && remainingMs <= 5 * 60_000;
+  const isTimerExpired = hasCallLimit && remainingMs <= 0;
+
+  useEffect(() => {
+    if (!isTimerExpired || expiredHandledRef.current) return;
+    expiredHandledRef.current = true;
+
+    for (const peerId of Array.from(pcsRef.current.keys())) {
+      cleanupPeer(peerId);
+    }
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      screenStreamRef.current = null;
+    }
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((t) => t.stop());
+      localStreamRef.current = null;
+    }
+
+    const exitMessage = 'This meeting reached its time limit and ended.';
+    if (canModerateCall) {
+      sendSignal({
+        type: 'meeting-ended',
+        from: currentUserId,
+        reason: `Meeting ended: ${effectiveMaxMinutes}-minute limit reached.`,
+      });
+      void onEndMeeting(meeting.id, exitMessage).catch(() => {
+        onLeave(exitMessage);
+      });
+    } else {
+      onLeave(exitMessage);
+    }
+  }, [isTimerExpired, canModerateCall, effectiveMaxMinutes, meeting.id, currentUserId]);
+
   const handleEndClick = async () => {
     setEnding(true);
     try {
@@ -1432,6 +1524,23 @@ export function GroupCallModal({
                 <Hand size={12} /> {raisedHandCount} Hand Raised
               </span>
             )}
+            <span
+              className={`webrtc-timer-pill ${
+                !hasCallLimit ? 'is-unlimited' : isTimerWarning ? 'is-warning' : ''
+              }`}
+              title={
+                hasCallLimit
+                  ? `Call limit: ${effectiveMaxMinutes} minutes`
+                  : 'Unlimited call duration'
+              }
+            >
+              <Clock size={12} />{' '}
+              {hasCallLimit
+                ? isTimerWarning
+                  ? `Ending in ${formatCallDuration(remainingMs)}`
+                  : `Time left · ${formatCallDuration(remainingMs)}`
+                : `Unlimited · ${formatCallDuration(elapsedMs)}`}
+            </span>
             <button type="button" className="share-chip" onClick={() => void handleCopyCallLink()}>
               {copiedLink ? <Check size={12} /> : <Copy size={12} />}{' '}
               {copiedLink ? 'Copied Call Link' : 'Copy Call Link'}
@@ -1440,7 +1549,7 @@ export function GroupCallModal({
               type="button"
               className="icon-button"
               aria-label="Leave call"
-              onClick={onLeave}
+              onClick={() => onLeave()}
             >
               <X size={16} />
             </button>
@@ -1525,6 +1634,13 @@ export function GroupCallModal({
                 Dismiss
               </button>
             </div>
+          </div>
+        )}
+
+        {isTimerWarning && (
+          <div className="webrtc-timer-warning-banner" role="alert">
+            <Clock size={14} />
+            <span>Less than 5 minutes remaining in this meeting.</span>
           </div>
         )}
 
@@ -1958,7 +2074,7 @@ export function GroupCallModal({
             {unreadChatCount > 0 && <span className="webrtc-chat-badge">{unreadChatCount}</span>}
           </button>
 
-          <button type="button" className="share-chip webrtc-leave-btn" onClick={onLeave}>
+          <button type="button" className="share-chip webrtc-leave-btn" onClick={() => onLeave()}>
             <Phone size={14} /> Leave Call
           </button>
 

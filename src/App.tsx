@@ -2009,6 +2009,7 @@ function MainApp({
             profile={profile}
             planLimit={activePlanLimit}
             primeYearlyPriceInr={planLimits?.prime.yearly_price_inr ?? 749}
+            primeMaxCallMinutes={planLimits?.prime.max_call_minutes ?? DEFAULT_PLAN_LIMITS.prime.max_call_minutes}
             initialInviteToken={initialInviteToken}
             initialGroupId={pendingMeetingLink?.groupId}
             initialMeetingId={pendingMeetingLink?.meetingId}

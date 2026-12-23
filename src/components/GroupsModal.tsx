@@ -193,6 +193,7 @@ export function GroupsModal({
   profile,
   planLimit,
   primeYearlyPriceInr = 749,
+  primeMaxCallMinutes = 60,
   initialInviteToken,
   initialGroupId,
   initialMeetingId,
@@ -214,6 +215,7 @@ export function GroupsModal({
   profile: ProfileRow;
   planLimit: PlanLimitRow;
   primeYearlyPriceInr?: number;
+  primeMaxCallMinutes?: number;
   initialInviteToken: string;
   initialGroupId?: string;
   initialMeetingId?: string;
@@ -915,7 +917,7 @@ export function GroupsModal({
     }
   };
 
-  const handleEndMeeting = async (meetingId: string) => {
+  const handleEndMeeting = async (meetingId: string, customNotice?: string) => {
     if (!selectedGroup) return;
     setError('');
     setNotice('');
@@ -926,7 +928,7 @@ export function GroupsModal({
       if (joinedMeeting?.id === meetingId) {
         setJoinedMeeting(null);
       }
-      setNotice('Meeting ended.');
+      setNotice(customNotice || 'Meeting ended.');
     } catch (err) {
       setError(formatCloudError(err, 'group'));
     } finally {
@@ -3953,9 +3955,15 @@ export function GroupsModal({
           currentUserDisplayName={profile.display_name || profile.email || 'You'}
           currentUserAvatarUrl={resolveAuthor(userId).avatarSrc}
           isGroupOwner={isSelectedExactOwner}
+          maxCallMinutes={primeMaxCallMinutes}
           resolveParticipant={resolveAuthor}
-          onEndMeeting={handleEndMeeting}
-          onLeave={() => setJoinedMeeting(null)}
+          onEndMeeting={(meetingId, reason) => handleEndMeeting(meetingId, reason)}
+          onLeave={(reason) => {
+            setJoinedMeeting(null);
+            if (reason) {
+              setNotice(reason);
+            }
+          }}
           onOpenMeetingLink={(gid, mid) => void openMeetingByLink(gid, mid)}
         />
       )}

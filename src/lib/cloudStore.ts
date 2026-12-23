@@ -377,6 +377,7 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       can_host_group_meetings: false,
       can_use_group_memes: false,
       can_use_ai_suggestions: false,
+      max_call_minutes: 0,
     },
     pro: {
       tier: 'pro',
@@ -389,6 +390,7 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       can_host_group_meetings: false,
       can_use_group_memes: false,
       can_use_ai_suggestions: false,
+      max_call_minutes: 0,
     },
     prime: {
       tier: 'prime',
@@ -401,6 +403,7 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       can_host_group_meetings: true,
       can_use_group_memes: true,
       can_use_ai_suggestions: true,
+      max_call_minutes: 60,
     },
   };
 
@@ -408,6 +411,12 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
     const tier = raw.tier as PlanTier;
     if (tier !== 'free' && tier !== 'pro' && tier !== 'prime') continue;
     const base = fallbackLimits[tier];
+    const parsedMaxCall =
+      raw.max_call_minutes !== undefined &&
+      raw.max_call_minutes !== null &&
+      !Number.isNaN(Number(raw.max_call_minutes))
+        ? Number(raw.max_call_minutes)
+        : base.max_call_minutes;
     fallbackLimits[tier] = {
       tier,
       storage_limit_bytes:
@@ -434,6 +443,7 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
         typeof raw.can_use_ai_suggestions === 'boolean'
           ? raw.can_use_ai_suggestions
           : base.can_use_ai_suggestions,
+      max_call_minutes: parsedMaxCall,
     };
   }
 
@@ -1308,6 +1318,9 @@ function normalizeGroupMeetingRow(raw: Record<string, unknown>): GroupMeetingRow
   const rawInvited = Array.isArray(raw.invited_user_ids)
     ? raw.invited_user_ids.map((id) => String(id)).filter(Boolean)
     : null;
+  const createdAt = String(raw.created_at ?? '');
+  const startedAt =
+    typeof raw.started_at === 'string' && raw.started_at ? raw.started_at : createdAt || null;
   return {
     id: String(raw.id ?? ''),
     group_id: String(raw.group_id ?? ''),
@@ -1318,9 +1331,45 @@ function normalizeGroupMeetingRow(raw: Record<string, unknown>): GroupMeetingRow
     room_slug: String(raw.room_slug ?? ''),
     title: typeof raw.title === 'string' ? raw.title : null,
     status: String(raw.status ?? 'live'),
-    created_at: String(raw.created_at ?? ''),
+    started_at: startedAt,
+    created_at: createdAt,
     ended_at: typeof raw.ended_at === 'string' ? raw.ended_at : null,
   };
+}
+
+export async function fetchMeetingMaxMinutes(meetingStartedBy?: string | null): Promise<number> {
+  const supabase = requireSupabase();
+  try {
+    let targetTier: PlanTier = 'prime';
+    if (meetingStartedBy) {
+      const { data: hostProfile } = await supabase
+        .from('profiles')
+        .select('plan')
+        .eq('id', meetingStartedBy)
+        .maybeSingle<{ plan?: PlanTier | null }>();
+      if (hostProfile?.plan === 'free' || hostProfile?.plan === 'pro' || hostProfile?.plan === 'prime') {
+        targetTier = hostProfile.plan;
+      }
+    }
+
+    const { data, error } = await supabase
+      .from('plan_limits')
+      .select('tier, max_call_minutes')
+      .in('tier', [targetTier, 'prime']);
+
+    if (!error && Array.isArray(data)) {
+      const rows = data as { tier?: string; max_call_minutes?: unknown }[];
+      const exactRow = rows.find((r) => r.tier === targetTier);
+      const primeRow = rows.find((r) => r.tier === 'prime');
+      const rawVal = exactRow?.max_call_minutes ?? primeRow?.max_call_minutes;
+      if (rawVal !== undefined && rawVal !== null && !Number.isNaN(Number(rawVal))) {
+        return Number(rawVal);
+      }
+    }
+  } catch {
+    // Fall back to Prime default if plan_limits or host profile lookup is restricted by RLS.
+  }
+  return 60;
 }
 
 export function isGroupMeetingLive(meeting: { status: string; ended_at?: string | null }): boolean {
@@ -1409,7 +1458,19 @@ export async function createGroupMeeting(
     }
   }
 
+  const startedAtIso = new Date().toISOString();
   const candidates: Record<string, unknown>[] = [
+    {
+      group_id: groupId,
+      host_id: hostId,
+      started_by: hostId,
+      invited_user_ids: cleanInvited,
+      mode,
+      room_slug: roomSlug,
+      title: cleanTitle,
+      status: 'live',
+      started_at: startedAtIso,
+    },
     {
       group_id: groupId,
       host_id: hostId,

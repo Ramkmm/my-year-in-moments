@@ -56,6 +56,7 @@ export interface PlanLimitRow {
   can_host_group_meetings: boolean;
   can_use_group_memes: boolean;
   can_use_ai_suggestions: boolean;
+  max_call_minutes: number;
 }
 
 export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
@@ -70,6 +71,7 @@ export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
     can_host_group_meetings: false,
     can_use_group_memes: false,
     can_use_ai_suggestions: false,
+    max_call_minutes: 0,
   },
   pro: {
     tier: 'pro',
@@ -82,6 +84,7 @@ export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
     can_host_group_meetings: false,
     can_use_group_memes: false,
     can_use_ai_suggestions: false,
+    max_call_minutes: 0,
   },
   prime: {
     tier: 'prime',
@@ -94,6 +97,7 @@ export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
     can_host_group_meetings: true,
     can_use_group_memes: true,
     can_use_ai_suggestions: true,
+    max_call_minutes: 60,
   },
 };
 
@@ -204,6 +208,7 @@ export interface GroupMeetingRow {
   room_slug: string;
   title?: string | null;
   status: string;
+  started_at?: string | null;
   created_at: string;
   ended_at?: string | null;
 }
