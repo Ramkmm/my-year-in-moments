@@ -38,7 +38,7 @@ import {
 import {
   acceptGroupInvite,
   blockGroupMember,
-  buildJitsiMeetingUrl,
+  buildGroupMeetingShareUrl,
   createGroupInvite,
   createGroupMeeting,
   createGroupMoment,
@@ -65,6 +65,7 @@ import {
   uploadGroupAvatar,
   uploadGroupBanner,
 } from '../lib/cloudStore';
+import { GroupCallModal } from './GroupCallModal';
 import {
   MEME_TEMPLATES,
   GROUP_EMOJIS,
@@ -179,6 +180,8 @@ export function GroupsModal({
   planLimit,
   primeYearlyPriceInr = 749,
   initialInviteToken,
+  initialGroupId,
+  initialMeetingId,
   unreadGroupIds,
   occasionsToday,
   seenCelebrationKeys,
@@ -190,6 +193,7 @@ export function GroupsModal({
   onMarkGroupCelebrationsSeen,
   onClose,
   onConsumeInviteToken,
+  onConsumeMeetingLink,
   onStorageChanged,
 }: {
   userId: string;
@@ -197,6 +201,8 @@ export function GroupsModal({
   planLimit: PlanLimitRow;
   primeYearlyPriceInr?: number;
   initialInviteToken: string;
+  initialGroupId?: string;
+  initialMeetingId?: string;
   unreadGroupIds: Record<string, boolean>;
   occasionsToday: GroupOccasionToday[];
   seenCelebrationKeys: Record<string, boolean>;
@@ -208,6 +214,7 @@ export function GroupsModal({
   onMarkGroupCelebrationsSeen: (groupId: string) => void;
   onClose: () => void;
   onConsumeInviteToken: () => void;
+  onConsumeMeetingLink?: () => void;
   onStorageChanged?: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<'my_groups' | 'create_join'>(
@@ -407,8 +414,12 @@ export function GroupsModal({
       const signedMedia = await signStoragePaths(mediaPaths).catch(() => ({}));
       setAvatarSignedUrls(signedMedia);
 
-      if (preferId && list.some((g) => g.id === preferId)) {
-        setSelectedGroupId(preferId);
+      const targetId = preferId || initialGroupId;
+      if (targetId && list.some((g) => g.id === targetId)) {
+        setSelectedGroupId(targetId);
+        if (!preferId && initialGroupId) {
+          setActiveTab('my_groups');
+        }
       } else if (list.length > 0 && !list.some((g) => g.id === selectedGroupId)) {
         setSelectedGroupId(list[0].id);
       }
@@ -496,6 +507,13 @@ export function GroupsModal({
 
       if (meetingsRes.status === 'fulfilled') {
         setActiveMeetings(meetingsRes.value);
+        if (initialMeetingId && (!initialGroupId || initialGroupId === groupId)) {
+          const targetMeeting = meetingsRes.value.find((m) => m.id === initialMeetingId);
+          if (targetMeeting) {
+            setJoinedMeeting(targetMeeting);
+          }
+          onConsumeMeetingLink?.();
+        }
       } else if (!silent) {
         setActiveMeetings([]);
       }
@@ -733,7 +751,10 @@ export function GroupsModal({
         mode,
         `${selectedGroup.name} ${mode === 'voice' ? 'Voice Call' : 'Video Meeting'}`
       );
-      setActiveMeetings((prev) => [created, ...prev.filter((m) => m.id !== created.id)]);
+      setActiveMeetings((prev) => [
+        created,
+        ...prev.filter((m) => m.id !== created.id && m.host_id !== userId),
+      ]);
       setJoinedMeeting(created);
       setNotice(
         mode === 'voice'
@@ -1758,7 +1779,9 @@ export function GroupsModal({
                         {activeMeetings.map((mtg) => {
                           const hostInfo = resolveAuthor(mtg.host_id);
                           const canEnd = mtg.host_id === userId || isSelectedExactOwner;
-                          const meetingHref = buildJitsiMeetingUrl(mtg.room_slug, mtg.mode);
+                          const newTabHref = `${window.location.origin}/#story`;
+                          const shareCallUrl = buildGroupMeetingShareUrl(selectedGroup.id, mtg.id);
+                          const copyCallKey = `call-${mtg.id}`;
                           return (
                             <div className="group-live-meeting-banner" key={mtg.id}>
                               <div className="group-live-meeting-info">
@@ -1779,13 +1802,21 @@ export function GroupsModal({
                                 >
                                   {mtg.mode === 'voice' ? <Phone size={12} /> : <Video size={12} />} Join Meeting
                                 </button>
+                                <button
+                                  type="button"
+                                  className="share-chip"
+                                  onClick={() => void copyText(shareCallUrl, copyCallKey)}
+                                >
+                                  {copiedId === copyCallKey ? <Check size={11} /> : <Copy size={11} />}{' '}
+                                  {copiedId === copyCallKey ? 'Copied Call Link' : 'Copy Call Link'}
+                                </button>
                                 <a
-                                  href={meetingHref}
+                                  href={newTabHref}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="share-chip"
                                 >
-                                  <ExternalLink size={11} /> New tab
+                                  <ExternalLink size={11} /> Open in new tab
                                 </a>
                                 {canEnd && (
                                   <button
@@ -3154,62 +3185,18 @@ export function GroupsModal({
         </div>
       )}
 
-      {joinedMeeting && (
-        <div
-          className="group-lightbox-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={joinedMeeting.title || 'Live Group Meeting'}
-          onClick={(e) => {
-            e.stopPropagation();
-            setJoinedMeeting(null);
-          }}
-        >
-          <div className="group-meeting-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="group-meeting-modal-head">
-              <div>
-                <strong>
-                  {joinedMeeting.mode === 'voice' ? 'Voice Call' : 'Video Meeting'} ·{' '}
-                  {joinedMeeting.title || selectedGroup?.name || 'Private Group'}
-                </strong>
-                <span>Room: {joinedMeeting.room_slug}</span>
-              </div>
-              <div className="group-meeting-modal-actions">
-                <a
-                  href={buildJitsiMeetingUrl(joinedMeeting.room_slug, joinedMeeting.mode)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="share-chip"
-                >
-                  <ExternalLink size={12} /> Open in new tab
-                </a>
-                {(joinedMeeting.host_id === userId || isSelectedExactOwner) && (
-                  <button
-                    type="button"
-                    className="remove-photo danger"
-                    onClick={() => void handleEndMeeting(joinedMeeting.id)}
-                  >
-                    <PhoneOff size={12} /> End Meeting
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label="Leave meeting view"
-                  onClick={() => setJoinedMeeting(null)}
-                >
-                  <X size={16} />
-                </button>
-              </div>
-            </div>
-            <iframe
-              src={buildJitsiMeetingUrl(joinedMeeting.room_slug, joinedMeeting.mode)}
-              title={joinedMeeting.title || 'Jitsi Group Meeting'}
-              allow="camera; microphone; fullscreen; display-capture; autoplay"
-              className="group-meeting-iframe"
-            />
-          </div>
-        </div>
+      {joinedMeeting && selectedGroup && (
+        <GroupCallModal
+          meeting={joinedMeeting}
+          group={selectedGroup}
+          currentUserId={userId}
+          currentUserDisplayName={profile.display_name || profile.email || 'You'}
+          currentUserAvatarUrl={resolveAuthor(userId).avatarSrc}
+          isOwnerOrHost={joinedMeeting.host_id === userId || isSelectedExactOwner}
+          resolveParticipant={resolveAuthor}
+          onEndMeeting={handleEndMeeting}
+          onLeave={() => setJoinedMeeting(null)}
+        />
       )}
     </motion.div>
   );

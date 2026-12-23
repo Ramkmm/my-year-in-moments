@@ -117,7 +117,7 @@ export function PlansModal({
                 enabled: true,
               },
               {
-                label: 'Voice & Video group meetings (Jitsi)',
+                label: 'Voice & Video group meetings',
                 enabled: lim.can_host_group_meetings,
               },
               {

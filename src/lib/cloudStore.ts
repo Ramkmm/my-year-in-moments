@@ -1248,9 +1248,10 @@ export async function removeGroupBanner(groupId: string, bannerPath: string | nu
   }
 }
 
-export function buildJitsiMeetingUrl(roomSlug: string, mode: GroupMeetingMode): string {
-  const cleanSlug = roomSlug.replace(/^\/+/, '');
-  return `https://jit.si/${cleanSlug}#config.startWithVideoMuted=${mode === 'voice' ? 'true' : 'false'}`;
+export function buildGroupMeetingShareUrl(groupId: string, meetingId: string): string {
+  const origin =
+    typeof window !== 'undefined' ? window.location.origin : 'https://my-year-in-moments.vercel.app';
+  return `${origin}/#group=${encodeURIComponent(groupId)}&meeting=${encodeURIComponent(meetingId)}`;
 }
 
 function normalizeGroupMeetingRow(raw: Record<string, unknown>): GroupMeetingRow {
@@ -1295,6 +1296,27 @@ export async function createGroupMeeting(
   const supabase = requireSupabase();
   const roomSlug = `myyear-${groupId.slice(0, 8)}-${crypto.randomUUID().slice(0, 8)}`;
   const cleanTitle = title?.trim() || (mode === 'voice' ? 'Group Voice Call' : 'Group Video Meeting');
+
+  // Mark any stale active meetings from this host in the same group as ended so banners don't pile up.
+  const endedAt = new Date().toISOString();
+  const cleanupRes = await supabase
+    .from('group_meetings')
+    .update({ status: 'ended', ended_at: endedAt })
+    .eq('group_id', groupId)
+    .eq('host_id', hostId)
+    .eq('status', 'active');
+  if (cleanupRes.error && isMissingColumnError(cleanupRes.error)) {
+    try {
+      await supabase
+        .from('group_meetings')
+        .update({ status: 'ended' })
+        .eq('group_id', groupId)
+        .eq('host_id', hostId)
+        .eq('status', 'active');
+    } catch {
+      // Ignore cleanup fallback errors.
+    }
+  }
 
   const candidates: Record<string, unknown>[] = [
     { group_id: groupId, host_id: hostId, mode, room_slug: roomSlug, title: cleanTitle, status: 'active' },

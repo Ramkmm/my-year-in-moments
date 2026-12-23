@@ -216,6 +216,15 @@ function saveStoredInviteToken(token: string) {
   }
 }
 
+function parseGroupMeetingHash(hash: string): { groupId: string; meetingId: string } | null {
+  if (!hash || !hash.startsWith('#group=')) return null;
+  const params = new URLSearchParams(hash.slice(1));
+  const groupId = params.get('group')?.trim() ?? '';
+  if (!groupId) return null;
+  const meetingId = params.get('meeting')?.trim() ?? '';
+  return { groupId, meetingId };
+}
+
 function parseRoutePath(pathname: string): { shareSlug: string; inviteToken: string } {
   const shareMatch = /^\/share\/([^/]+)\/?$/.exec(pathname);
   if (shareMatch) {
@@ -315,6 +324,10 @@ function MainApp({
   // Modals & UI state
   const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(null);
   const [groupsOpen, setGroupsOpen] = useState<boolean>(false);
+  const [pendingMeetingLink, setPendingMeetingLink] = useState<{
+    groupId: string;
+    meetingId: string;
+  } | null>(() => parseGroupMeetingHash(window.location.hash));
   const [unreadGroupIds, setUnreadGroupIds] = useState<Record<string, boolean>>({});
   const [occasionsToday, setOccasionsToday] = useState<GroupOccasionToday[]>([]);
   const [seenCelebrationsState, setSeenCelebrationsState] = useState<{
@@ -361,12 +374,27 @@ function MainApp({
         setIsDemo(true);
         setSlide(0);
         setIsFullscreen(false);
+        return;
+      }
+      const callTarget = parseGroupMeetingHash(window.location.hash);
+      if (callTarget) {
+        setPendingMeetingLink(callTarget);
       }
     };
     syncDemoHash();
     window.addEventListener('hashchange', syncDemoHash);
     return () => window.removeEventListener('hashchange', syncDemoHash);
   }, []);
+
+  useEffect(() => {
+    if (pendingMeetingLink && authReady) {
+      if (authUser) {
+        setGroupsOpen(true);
+      } else {
+        setAuthModalMode('login');
+      }
+    }
+  }, [pendingMeetingLink, authReady, authUser]);
 
   useEffect(() => {
     groupsOpenRef.current = groupsOpen;
@@ -1982,6 +2010,14 @@ function MainApp({
             planLimit={activePlanLimit}
             primeYearlyPriceInr={planLimits?.prime.yearly_price_inr ?? 749}
             initialInviteToken={initialInviteToken}
+            initialGroupId={pendingMeetingLink?.groupId}
+            initialMeetingId={pendingMeetingLink?.meetingId}
+            onConsumeMeetingLink={() => {
+              setPendingMeetingLink(null);
+              if (window.location.hash.startsWith('#group=')) {
+                window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
+              }
+            }}
             unreadGroupIds={unreadGroupIds}
             occasionsToday={occasionsToday}
             seenCelebrationKeys={seenCelebrationKeys}
