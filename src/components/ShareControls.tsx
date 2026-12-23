@@ -18,7 +18,7 @@ export function ShareControls({
 
   const shareUrl = shareSlug ? `${window.location.origin}/share/${shareSlug}` : '';
   const encodedUrl = encodeURIComponent(shareUrl);
-  const encodedText = encodeURIComponent(`${title} — Moments 365`);
+  const encodedText = encodeURIComponent(`${title} — Moments365days`);
 
   const copyLink = async () => {
     if (!shareUrl) return;

@@ -2598,7 +2598,7 @@ export function GroupsModal({
                                                 <span className="sticker-picker-emoji">{parsedSticker.emoji}</span>
                                                 <div>
                                                   <strong>{parsedSticker.label}</strong>
-                                                  <span style={{ color: parsedSticker.accent }}>MOMENTS 365 STICKER</span>
+                                                  <span style={{ color: parsedSticker.accent }}>MOMENTS365DAYS STICKER</span>
                                                 </div>
                                               </div>
                                             );
@@ -2939,10 +2939,10 @@ export function GroupsModal({
                         <div className="invites-list">
                           {invites.map((inv) => {
                             const inviteLink = `${window.location.origin}/invite/${inv.invite_token}`;
-                            const shareBody = `You're invited to join "${selectedGroup.name}" on Moments 365!\n\nOpen this invite link: ${inviteLink}\nOr paste invite token: ${inv.invite_token}`;
+                            const shareBody = `You're invited to join "${selectedGroup.name}" on Moments365days!\n\nOpen this invite link: ${inviteLink}\nOr paste invite token: ${inv.invite_token}`;
                             const waHref = `https://wa.me/?text=${encodeURIComponent(shareBody)}`;
                             const mailHref = `mailto:${encodeURIComponent(inv.invited_email)}?subject=${encodeURIComponent(
-                              `Join "${selectedGroup.name}" on Moments 365`
+                              `Join "${selectedGroup.name}" on Moments365days`
                             )}&body=${encodeURIComponent(shareBody)}`;
                             return (
                               <div className="invite-row invite-row-rich" key={inv.id}>

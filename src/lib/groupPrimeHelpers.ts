@@ -57,7 +57,7 @@ export const MEME_TEMPLATES: MemeTemplate[] = [
     category: 'Funny / Cheers',
     name: 'Cheers Squad',
     defaultTop: 'CORE MEMORY UNLOCKED',
-    defaultBottom: 'FRAME THIS ONE FOR MOMENTS 365',
+    defaultBottom: 'FRAME THIS ONE FOR MOMENTS365DAYS',
     bgStart: '#7c2d12',
     bgEnd: '#581c87',
     accent: '#fed7aa',
@@ -170,7 +170,7 @@ export async function renderMemeCardToPngFile(params: {
 
   ctx.fillStyle = 'rgba(255,255,255,0.68)';
   ctx.font = '600 14px sans-serif';
-  ctx.fillText('MOMENTS 365 · PRIME CARD', width / 2, height - 38);
+  ctx.fillText('MOMENTS365DAYS · PRIME CARD', width / 2, height - 38);
 
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   if (!blob) {
@@ -265,7 +265,7 @@ export async function renderStickerCardToPngFile(sticker: StickerBadge): Promise
 
   ctx.fillStyle = sticker.accent;
   ctx.font = '700 13px sans-serif';
-  ctx.fillText('✦  MOMENTS 365 STICKER  ✦', width / 2, 286);
+  ctx.fillText('✦  MOMENTS365DAYS STICKER  ✦', width / 2, 286);
 
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   if (!blob) {

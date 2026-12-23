@@ -354,6 +354,21 @@ function MainApp({
   }, [localPhotoUrls]);
 
   useEffect(() => {
+    const syncDemoHash = () => {
+      if (window.location.hash === '#demo') {
+        setHasSavedStory((prev) => prev || Boolean(readSavedStoryFromStorage()));
+        setStory(DEMO_STORY);
+        setIsDemo(true);
+        setSlide(0);
+        setIsFullscreen(false);
+      }
+    };
+    syncDemoHash();
+    window.addEventListener('hashchange', syncDemoHash);
+    return () => window.removeEventListener('hashchange', syncDemoHash);
+  }, []);
+
+  useEffect(() => {
     groupsOpenRef.current = groupsOpen;
     if (!groupsOpen) {
       activeViewedGroupIdRef.current = '';
@@ -2029,6 +2044,11 @@ function MainApp({
           <DemoTourModal
             planLimits={planLimits ?? DEFAULT_PLAN_LIMITS}
             onComparePlans={() => setPlansOpen(true)}
+            onOpenLiveDemo={() => {
+              setDemoTourOpen(false);
+              previewDemoJournal();
+              window.location.hash = '#demo';
+            }}
             onClose={() => setDemoTourOpen(false)}
           />
         )}

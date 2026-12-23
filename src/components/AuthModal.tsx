@@ -55,7 +55,7 @@ export function AuthModal({
           password,
         });
         if (signInErr) throw signInErr;
-        onSuccess('Signed in to Moments 365.');
+        onSuccess('Signed in to Moments365days.');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed. Please try again.');
@@ -90,7 +90,7 @@ export function AuthModal({
             <div className="eyebrow">
               <Sparkles size={12} /> {mode === 'login' ? 'WELCOME BACK' : 'CREATE YOUR ORBIT'}
             </div>
-            <h2>{mode === 'login' ? 'Log in to Moments 365.' : 'Sign up for free.'}</h2>
+            <h2>{mode === 'login' ? 'Log in to Moments365days.' : 'Sign up for free.'}</h2>
           </div>
           <button type="button" className="icon-button" onClick={onClose} aria-label="Close auth dialog">
             <X size={17} />

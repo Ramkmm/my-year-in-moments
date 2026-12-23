@@ -34,7 +34,7 @@ export function ShareView({ slug, onGoHome }: { slug: string; onGoHome: () => vo
       : result?.kind === 'chapter'
         ? result.chapter.title
         : 'Shared Story';
-  const encodedShareText = encodeURIComponent(`${shareTitle} — Moments 365`);
+  const encodedShareText = encodeURIComponent(`${shareTitle} — Moments365days`);
 
   const copyPublicUrl = async () => {
     if (!publicUrl) return;
@@ -276,7 +276,7 @@ export function ShareView({ slug, onGoHome }: { slug: string; onGoHome: () => vo
           <BrandLogo size={24} />
         </a>
         <button type="button" className="edit-link" onClick={onGoHome}>
-          <ArrowLeft size={14} /> Back to Moments 365
+          <ArrowLeft size={14} /> Back to Moments365days
         </button>
       </nav>
 
@@ -296,7 +296,7 @@ export function ShareView({ slug, onGoHome }: { slug: string; onGoHome: () => vo
             <h3>Nothing shared at this link</h3>
             <p>This yearbook or chapter may be private or no longer available.</p>
             <button type="button" className="button button-light" onClick={onGoHome}>
-              Explore Moments 365
+              Explore Moments365days
             </button>
           </div>
         )}

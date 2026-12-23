@@ -69,7 +69,7 @@ export function BrandLogo({
       </svg>
       {showWordmark && (
         <span className="m365-wordmark">
-          Moments <em>365</em>
+          Moments<em>365</em>days
         </span>
       )}
     </span>
