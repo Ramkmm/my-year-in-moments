@@ -1305,18 +1305,56 @@ export function buildGroupMeetingShareUrl(groupId: string, meetingId: string): s
 function normalizeGroupMeetingRow(raw: Record<string, unknown>): GroupMeetingRow {
   const rawMode = String(raw.mode ?? 'video').toLowerCase();
   const mode: GroupMeetingMode = rawMode === 'voice' ? 'voice' : 'video';
+  const rawInvited = Array.isArray(raw.invited_user_ids)
+    ? raw.invited_user_ids.map((id) => String(id)).filter(Boolean)
+    : null;
   return {
     id: String(raw.id ?? ''),
     group_id: String(raw.group_id ?? ''),
     host_id: String(raw.host_id ?? raw.started_by ?? raw.created_by ?? raw.user_id ?? ''),
     started_by: typeof raw.started_by === 'string' ? raw.started_by : null,
+    invited_user_ids: rawInvited,
     mode,
     room_slug: String(raw.room_slug ?? ''),
     title: typeof raw.title === 'string' ? raw.title : null,
-    status: String(raw.status ?? 'active'),
+    status: String(raw.status ?? 'live'),
     created_at: String(raw.created_at ?? ''),
     ended_at: typeof raw.ended_at === 'string' ? raw.ended_at : null,
   };
+}
+
+export function isGroupMeetingLive(meeting: { status: string; ended_at?: string | null }): boolean {
+  const s = (meeting.status || '').trim().toLowerCase();
+  return !meeting.ended_at && (s === 'live' || s === 'active');
+}
+
+export function canUserAccessMeeting(
+  meeting: GroupMeetingRow,
+  userId: string,
+  isGroupOwner: boolean
+): boolean {
+  if (isGroupOwner || meeting.host_id === userId || meeting.started_by === userId) {
+    return true;
+  }
+  if (meeting.invited_user_ids === null || meeting.invited_user_ids === undefined) {
+    return true;
+  }
+  return meeting.invited_user_ids.includes(userId);
+}
+
+export async function fetchGroupMeetingById(meetingId: string): Promise<GroupMeetingRow | null> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from('group_meetings')
+    .select('*')
+    .eq('id', meetingId)
+    .maybeSingle<Record<string, unknown>>();
+
+  if (error) {
+    throw new Error(formatCloudError(error, 'group'));
+  }
+
+  return data ? normalizeGroupMeetingRow(data) : null;
 }
 
 export async function fetchActiveGroupMeetings(groupId: string): Promise<GroupMeetingRow[]> {
@@ -1333,41 +1371,83 @@ export async function fetchActiveGroupMeetings(groupId: string): Promise<GroupMe
 
   return ((data ?? []) as Record<string, unknown>[])
     .map(normalizeGroupMeetingRow)
-    .filter((m) => m.status.toLowerCase() === 'active' && !m.ended_at && Boolean(m.room_slug));
+    .filter((m) => isGroupMeetingLive(m) && Boolean(m.room_slug));
 }
 
 export async function createGroupMeeting(
   groupId: string,
   hostId: string,
   mode: GroupMeetingMode,
-  title?: string
+  title?: string,
+  invitedUserIds?: string[] | null
 ): Promise<GroupMeetingRow> {
   const supabase = requireSupabase();
   const roomSlug = `myyear-${groupId.slice(0, 8)}-${crypto.randomUUID().slice(0, 8)}`;
   const cleanTitle = title?.trim() || (mode === 'voice' ? 'Group Voice Call' : 'Group Video Meeting');
+  const cleanInvited =
+    Array.isArray(invitedUserIds) && invitedUserIds.length > 0
+      ? Array.from(new Set(invitedUserIds))
+      : null;
 
-  // Mark any stale active meetings from this host in the same group as ended so banners don't pile up.
+  // Mark any stale active/live meetings from this host in the same group as ended so banners don't pile up.
   const endedAt = new Date().toISOString();
   const cleanupRes = await supabase
     .from('group_meetings')
     .update({ status: 'ended', ended_at: endedAt })
     .eq('group_id', groupId)
     .eq('host_id', hostId)
-    .eq('status', 'active');
+    .in('status', ['active', 'live']);
   if (cleanupRes.error && isMissingColumnError(cleanupRes.error)) {
     try {
       await supabase
         .from('group_meetings')
         .update({ status: 'ended' })
         .eq('group_id', groupId)
-        .eq('host_id', hostId)
-        .eq('status', 'active');
+        .in('status', ['active', 'live']);
     } catch {
       // Ignore cleanup fallback errors.
     }
   }
 
   const candidates: Record<string, unknown>[] = [
+    {
+      group_id: groupId,
+      host_id: hostId,
+      started_by: hostId,
+      invited_user_ids: cleanInvited,
+      mode,
+      room_slug: roomSlug,
+      title: cleanTitle,
+      status: 'live',
+    },
+    {
+      group_id: groupId,
+      host_id: hostId,
+      invited_user_ids: cleanInvited,
+      mode,
+      room_slug: roomSlug,
+      title: cleanTitle,
+      status: 'live',
+    },
+    {
+      group_id: groupId,
+      host_id: hostId,
+      started_by: hostId,
+      invited_user_ids: cleanInvited,
+      mode,
+      room_slug: roomSlug,
+      title: cleanTitle,
+      status: 'active',
+    },
+    {
+      group_id: groupId,
+      host_id: hostId,
+      invited_user_ids: cleanInvited,
+      mode,
+      room_slug: roomSlug,
+      title: cleanTitle,
+      status: 'active',
+    },
     { group_id: groupId, host_id: hostId, mode, room_slug: roomSlug, title: cleanTitle, status: 'active' },
     { group_id: groupId, host_id: hostId, mode, room_slug: roomSlug, status: 'active' },
     { group_id: groupId, created_by: hostId, mode, room_slug: roomSlug, status: 'active' },
@@ -1386,6 +1466,11 @@ export async function createGroupMeeting(
     }
     lastErr = res.error;
     if (!isMissingColumnError(res.error)) {
+      const msg = String((res.error as { message?: unknown }).message ?? '').toLowerCase();
+      // If a DB check constraint rejects status='live', continue trying 'active' candidates.
+      if (msg.includes('check') && payload.status === 'live') {
+        continue;
+      }
       throw new Error(formatCloudError(res.error, 'group'));
     }
   }

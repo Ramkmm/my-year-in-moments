@@ -774,6 +774,16 @@ html,body,main{overflow-x:clip;max-width:100%}
 .optional-individual-invite{margin-bottom:10px;padding:8px 10px;border:1px dashed #d6ccbf;border-radius:2px;background:#fcfaf6}
 .optional-individual-invite>summary{cursor:pointer;font-size:11px;font-weight:700;letter-spacing:.05em;color:#55485f;text-transform:uppercase}
 
+.meeting-audience-toggle{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.meeting-audience-picker{margin-top:8px;padding:10px 12px;background:#fff;border:1px solid #dfd6c7;border-radius:2px;display:flex;flex-direction:column;gap:8px}
+.meeting-audience-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11px;color:#211c25}
+.meeting-audience-shortcuts{display:flex;gap:6px}
+.meeting-audience-members{display:flex;flex-wrap:wrap;gap:6px}
+.meeting-audience-chip{display:inline-flex;align-items:center;gap:6px;padding:5px 9px;border:1px solid #d5ccbd;background:#faf7f2;border-radius:2px;font-size:11px;color:#211c25;cursor:pointer}
+.meeting-audience-chip em{font-style:normal;font-size:9px;letter-spacing:.06em;color:#6b5c77}
+.inline-call-link-btn{display:inline-flex;align-items:center;gap:4px;margin:0 4px;padding:2px 8px;border:1px solid #7c4dbb;background:#f3ebff;color:#4f2d87;font-size:11px;font-weight:700;border-radius:2px;cursor:pointer;vertical-align:baseline}
+.inline-call-link-btn:hover{background:#e7d9fb}
+
 @media(max-width:860px){
   .webrtc-body.chat-open{flex-direction:column}
   .webrtc-side-drawer{width:100%;flex:0 0 auto;max-height:42dvh;border-left:0;border-top:1px solid rgba(255,255,255,.14)}

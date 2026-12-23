@@ -2014,8 +2014,15 @@ function MainApp({
             initialMeetingId={pendingMeetingLink?.meetingId}
             onConsumeMeetingLink={() => {
               setPendingMeetingLink(null);
-              if (window.location.hash.startsWith('#group=')) {
-                window.history.replaceState({}, '', `${window.location.pathname}${window.location.search}`);
+              if (window.location.hash.includes('meeting=')) {
+                const params = new URLSearchParams(window.location.hash.slice(1));
+                params.delete('meeting');
+                const nextHash = params.toString() ? `#${params.toString()}` : '';
+                window.history.replaceState(
+                  {},
+                  '',
+                  `${window.location.pathname}${window.location.search}${nextHash}`
+                );
               }
             }}
             unreadGroupIds={unreadGroupIds}

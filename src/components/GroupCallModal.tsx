@@ -323,10 +323,10 @@ export function GroupCallModal({
   currentUserDisplayName,
   currentUserAvatarUrl,
   isGroupOwner = false,
-  isOwnerOrHost,
   resolveParticipant,
   onEndMeeting,
   onLeave,
+  onOpenMeetingLink,
 }: {
   meeting: GroupMeetingRow;
   group: GroupWithRole;
@@ -334,17 +334,16 @@ export function GroupCallModal({
   currentUserDisplayName: string;
   currentUserAvatarUrl?: string;
   isGroupOwner?: boolean;
-  isOwnerOrHost: boolean;
   resolveParticipant: (userId: string) => { label: string; avatarSrc: string };
   onEndMeeting: (meetingId: string) => Promise<void>;
   onLeave: () => void;
+  onOpenMeetingLink?: (groupId: string, meetingId: string) => void;
 }) {
   const voiceOnly = meeting.mode === 'voice';
-  const isHostModerator = Boolean(
+  const canModerateCall = Boolean(
     isGroupOwner ||
-      isOwnerOrHost ||
-      meeting.host_id === currentUserId ||
-      meeting.started_by === currentUserId
+      meeting.started_by === currentUserId ||
+      (!meeting.started_by && meeting.host_id === currentUserId)
   );
 
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -470,7 +469,7 @@ export function GroupCallModal({
 
   const sendHostControl = (targetUserId: string | 'all', action: HostControlAction) => {
     const ch = channelRef.current;
-    if (!ch || !isHostModerator) return;
+    if (!ch || !canModerateCall) return;
     const payload: HostControlPayload = {
       id: crypto.randomUUID(),
       from: currentUserId,
@@ -1428,7 +1427,7 @@ export function GroupCallModal({
             </span>
           </div>
           <div className="group-meeting-modal-actions">
-            {isHostModerator && raisedHandCount > 0 && (
+            {canModerateCall && raisedHandCount > 0 && (
               <span className="webrtc-raised-counter" title={`${raisedHandCount} participant(s) raised hand`}>
                 <Hand size={12} /> {raisedHandCount} Hand Raised
               </span>
@@ -1448,7 +1447,7 @@ export function GroupCallModal({
           </div>
         </div>
 
-        {isHostModerator && (
+        {canModerateCall && (
           <div className="webrtc-host-bar" role="region" aria-label="Host moderation controls">
             <span className="webrtc-host-label">
               <Shield size={12} /> Host Controls
@@ -1604,7 +1603,7 @@ export function GroupCallModal({
                     voiceOnly={voiceOnly}
                     presenting={Boolean(meta?.presenting)}
                     handRaised={Boolean(meta?.handRaised)}
-                    canHostModerate={isHostModerator}
+                    canHostModerate={canModerateCall}
                     onHostAction={(action) => sendHostControl(entry.userId, action)}
                   />
                 );
@@ -1666,7 +1665,40 @@ export function GroupCallModal({
                             <strong>{isSelf ? 'You' : msg.displayName}</strong>
                             <span>{formatChatTime(msg.createdAt)}</span>
                           </div>
-                          <p className="webrtc-chat-text">{msg.text}</p>
+                          <p className="webrtc-chat-text">
+                            {(() => {
+                              const callRe = /(https?:\/\/[^\s]*?#group=[^\s&]+&meeting=[^\s]+|\/#group=[^\s&]+&meeting=[^\s]+)/g;
+                              const parts = msg.text.split(callRe);
+                              return parts.map((part, pIdx) => {
+                                if (!part) return null;
+                                const hashIdx = part.indexOf('#group=');
+                                if (hashIdx !== -1 && !scan.flagged) {
+                                  const qs = new URLSearchParams(part.slice(hashIdx + 1));
+                                  const gid = qs.get('group') ?? '';
+                                  const mid = qs.get('meeting') ?? '';
+                                  if (gid && mid) {
+                                    return (
+                                      <button
+                                        key={pIdx}
+                                        type="button"
+                                        className="inline-call-link-btn"
+                                        onClick={() => {
+                                          if (onOpenMeetingLink) {
+                                            onOpenMeetingLink(gid, mid);
+                                          } else {
+                                            window.location.hash = `#group=${encodeURIComponent(gid)}&meeting=${encodeURIComponent(mid)}`;
+                                          }
+                                        }}
+                                      >
+                                        Join Live Call ({mid.slice(0, 8)}…)
+                                      </button>
+                                    );
+                                  }
+                                }
+                                return <span key={pIdx}>{part}</span>;
+                              });
+                            })()}
+                          </p>
                           {scan.flagged && (
                             <div className="webrtc-chat-warning" role="alert">
                               <ShieldAlert size={12} />
@@ -1930,7 +1962,7 @@ export function GroupCallModal({
             <Phone size={14} /> Leave Call
           </button>
 
-          {isHostModerator && (
+          {canModerateCall && (
             <button
               type="button"
               className="remove-photo danger webrtc-end-btn"

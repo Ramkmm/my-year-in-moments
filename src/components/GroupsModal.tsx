@@ -43,6 +43,7 @@ import {
   addGroupMomentAttachments,
   blockGroupMember,
   buildGroupMeetingShareUrl,
+  canUserAccessMeeting,
   createGroupInvite,
   createGroupMeeting,
   createGroupMoment,
@@ -56,11 +57,13 @@ import {
   fetchBlockedGroupUsers,
   fetchGroupContentReports,
   fetchGroupDetails,
+  fetchGroupMeetingById,
   fetchGroupMembers,
   fetchUserGroups,
   formatCloudError,
   getLocalTodayIsoDate,
   inspectSuspiciousLinks,
+  isGroupMeetingLive,
   regenerateGroupCommonInviteCode,
   removeGroupAvatar,
   removeGroupBanner,
@@ -275,11 +278,15 @@ export function GroupsModal({
     height: number;
   }>({ active: false, startY: 0, startPct: 25, moved: false, height: 150 });
 
-  // Live meetings state (Prime hosts; all group members can join)
+  // Live meetings state (Prime hosts; group-wide or selected members)
   const [activeMeetings, setActiveMeetings] = useState<GroupMeetingRow[]>([]);
+  const [meetingAudience, setMeetingAudience] = useState<'group' | 'selected'>('group');
+  const [selectedMeetingMemberIds, setSelectedMeetingMemberIds] = useState<string[]>([]);
   const [startingMeetingMode, setStartingMeetingMode] = useState<GroupMeetingMode | ''>('');
   const [endingMeetingId, setEndingMeetingId] = useState<string>('');
+  const [postingCallMomentId, setPostingCallMomentId] = useState<string>('');
   const [joinedMeeting, setJoinedMeeting] = useState<GroupMeetingRow | null>(null);
+  const consumedMeetingKeyRef = useRef<string>('');
 
   // Composer interactive tools (Meme, Emoji, Sticker, AI)
   const [composerToolTab, setComposerToolTab] = useState<'' | 'meme' | 'emoji' | 'sticker' | 'ai'>('');
@@ -537,13 +544,6 @@ export function GroupsModal({
 
       if (meetingsRes.status === 'fulfilled') {
         setActiveMeetings(meetingsRes.value);
-        if (initialMeetingId && (!initialGroupId || initialGroupId === groupId)) {
-          const targetMeeting = meetingsRes.value.find((m) => m.id === initialMeetingId);
-          if (targetMeeting) {
-            setJoinedMeeting(targetMeeting);
-          }
-          onConsumeMeetingLink?.();
-        }
       } else if (!silent) {
         setActiveMeetings([]);
       }
@@ -575,11 +575,77 @@ export function GroupsModal({
       setLightboxState(null);
       setBannerLightboxOpen(false);
       setBannerPosPct(readGroupBannerPositionPct(selectedGroupId));
-      setJoinedMeeting(null);
+      setJoinedMeeting((prev) => (prev && prev.group_id === selectedGroupId ? prev : null));
+      setMeetingAudience('group');
+      setSelectedMeetingMemberIds([]);
       setComposerToolTab('');
       setReplyToolState(null);
     }
   }, [selectedGroupId]);
+
+  const openMeetingByLink = async (targetGroupId: string, targetMeetingId: string) => {
+    setError('');
+    setNotice('');
+    setActiveTab('my_groups');
+
+    if (targetGroupId && groups.some((g) => g.id === targetGroupId) && selectedGroupId !== targetGroupId) {
+      setSelectedGroupId(targetGroupId);
+    }
+
+    onConsumeMeetingLink?.();
+
+    try {
+      const mtg = await fetchGroupMeetingById(targetMeetingId);
+      if (!mtg) {
+        setError('This meeting could not be found or has already ended.');
+        return;
+      }
+
+      const resolvedGroupId = mtg.group_id || targetGroupId;
+      const targetGroup = groups.find((g) => g.id === resolvedGroupId);
+      if (!targetGroup) {
+        setError('You are not a member of the group for this call link.');
+        return;
+      }
+      if (selectedGroupId !== resolvedGroupId) {
+        setSelectedGroupId(resolvedGroupId);
+      }
+
+      const statusLower = mtg.status.trim().toLowerCase();
+      if (statusLower === 'ended' || Boolean(mtg.ended_at) || !isGroupMeetingLive(mtg)) {
+        setError('This meeting has already ended.');
+        return;
+      }
+
+      const isOwnerForTarget = Boolean(
+        targetGroup.role === 'owner' || targetGroup.owner_id === userId
+      );
+      if (!canUserAccessMeeting(mtg, userId, isOwnerForTarget)) {
+        setError('This private call is limited to selected group members.');
+        return;
+      }
+
+      setActiveMeetings((prev) => [mtg, ...prev.filter((m) => m.id !== mtg.id)]);
+      setJoinedMeeting(mtg);
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    }
+  };
+
+  useEffect(() => {
+    if (loading || !initialMeetingId) return;
+    const key = `${initialGroupId || ''}:${initialMeetingId}`;
+    if (consumedMeetingKeyRef.current === key) return;
+    consumedMeetingKeyRef.current = key;
+
+    if (initialGroupId && !groups.some((g) => g.id === initialGroupId)) {
+      onConsumeMeetingLink?.();
+      setError('You are not a member of the group for this call link.');
+      return;
+    }
+
+    void openMeetingByLink(initialGroupId || selectedGroupId, initialMeetingId);
+  }, [loading, initialGroupId, initialMeetingId, groups.length]);
 
   useEffect(() => {
     if (!bannerLightboxOpen) return;
@@ -774,28 +840,78 @@ export function GroupsModal({
     if (!selectedGroup || !planLimit.can_host_group_meetings) return;
     setError('');
     setNotice('');
+    if (meetingAudience === 'selected' && selectedMeetingMemberIds.length === 0) {
+      setError('Select at least one group member or switch the call audience to Whole Group.');
+      return;
+    }
+    const invitedUserIds = meetingAudience === 'selected' ? selectedMeetingMemberIds : null;
     setStartingMeetingMode(mode);
     try {
       const created = await createGroupMeeting(
         selectedGroup.id,
         userId,
         mode,
-        `${selectedGroup.name} ${mode === 'voice' ? 'Voice Call' : 'Video Meeting'}`
+        `${selectedGroup.name} ${mode === 'voice' ? 'Voice Call' : 'Video Meeting'}`,
+        invitedUserIds
       );
       setActiveMeetings((prev) => [
         created,
         ...prev.filter((m) => m.id !== created.id && m.host_id !== userId),
       ]);
       setJoinedMeeting(created);
-      setNotice(
-        mode === 'voice'
-          ? 'Live voice call started for all members in this group.'
-          : 'Live video meeting started for all members in this group.'
-      );
+      if (invitedUserIds && invitedUserIds.length > 0) {
+        setNotice(
+          mode === 'voice'
+            ? `Live voice call started for ${invitedUserIds.length} selected member(s).`
+            : `Live video meeting started for ${invitedUserIds.length} selected member(s).`
+        );
+      } else {
+        setNotice(
+          mode === 'voice'
+            ? 'Live voice call started for the whole group.'
+            : 'Live video meeting started for the whole group.'
+        );
+      }
     } catch (err) {
       setError(formatCloudError(err, 'group'));
     } finally {
       setStartingMeetingMode('');
+    }
+  };
+
+  const handlePostCallLinkToGroup = async (mtg: GroupMeetingRow) => {
+    if (!selectedGroup) return;
+    setError('');
+    setNotice('');
+    setPostingCallMomentId(mtg.id);
+    try {
+      const callUrl = buildGroupMeetingShareUrl(selectedGroup.id, mtg.id);
+      const kindLabel = mtg.mode === 'voice' ? 'Voice Call' : 'Video Meeting';
+      const audienceNote =
+        mtg.invited_user_ids && mtg.invited_user_ids.length > 0
+          ? `Invited ${mtg.invited_user_ids.length} selected member(s).`
+          : 'Open to the whole group.';
+      const allowedCategory = GROUP_CATEGORIES.some((c) => c.value === selectedGroup.category)
+        ? selectedGroup.category
+        : 'personal';
+      await createGroupMoment(
+        userId,
+        selectedGroup.id,
+        {
+          title: mtg.title || `${selectedGroup.name} ${kindLabel}`,
+          story: `Join our live ${kindLabel} now: ${callUrl}\n${audienceNote}`,
+          category: allowedCategory,
+          locationName: '',
+          happenedOn: getLocalTodayIsoDate(),
+        },
+        []
+      );
+      setNotice('Posted call link to Group Moments.');
+      await loadDetails(selectedGroup.id, isSelectedExactOwner);
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setPostingCallMomentId('');
     }
   };
 
@@ -1955,6 +2071,25 @@ export function GroupsModal({
                     <div className="group-meetings-launchers">
                       {canHostMeetings ? (
                         <>
+                          <div className="meeting-audience-toggle" role="group" aria-label="Call audience">
+                            <button
+                              type="button"
+                              className={`share-chip ${meetingAudience === 'group' ? 'active' : ''}`}
+                              onClick={() => setMeetingAudience('group')}
+                            >
+                              Whole Group
+                            </button>
+                            <button
+                              type="button"
+                              className={`share-chip ${meetingAudience === 'selected' ? 'active' : ''}`}
+                              onClick={() => setMeetingAudience('selected')}
+                            >
+                              Selected Members
+                              {selectedMeetingMemberIds.length > 0
+                                ? ` (${selectedMeetingMemberIds.length})`
+                                : ''}
+                            </button>
+                          </div>
                           <button
                             type="button"
                             className="share-chip group-call-btn"
@@ -1996,14 +2131,86 @@ export function GroupsModal({
                       )}
                     </div>
 
-                    {activeMeetings.length > 0 && (
+                    {canHostMeetings && meetingAudience === 'selected' && (() => {
+                      const inviteCandidates = members.filter((m) => m.user_id !== userId);
+                      return (
+                        <div className="meeting-audience-picker">
+                          <div className="meeting-audience-head">
+                            <strong>Select members for this private call:</strong>
+                            {inviteCandidates.length > 0 && (
+                              <div className="meeting-audience-shortcuts">
+                                <button
+                                  type="button"
+                                  className="share-chip"
+                                  onClick={() =>
+                                    setSelectedMeetingMemberIds(inviteCandidates.map((m) => m.user_id))
+                                  }
+                                >
+                                  Select all
+                                </button>
+                                <button
+                                  type="button"
+                                  className="share-chip"
+                                  onClick={() => setSelectedMeetingMemberIds([])}
+                                >
+                                  Clear
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          {inviteCandidates.length === 0 ? (
+                            <p className="groups-muted" style={{ margin: 0 }}>
+                              No other members in this group yet. Invite members below or switch to Whole Group.
+                            </p>
+                          ) : (
+                            <div className="meeting-audience-members">
+                              {inviteCandidates.map((m) => {
+                                const checked = selectedMeetingMemberIds.includes(m.user_id);
+                                const label = m.display_name || m.email || 'Group member';
+                                return (
+                                  <label className="meeting-audience-chip" key={m.user_id}>
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={(e) => {
+                                        const isOn = e.target.checked;
+                                        setSelectedMeetingMemberIds((prev) =>
+                                          isOn
+                                            ? Array.from(new Set([...prev, m.user_id]))
+                                            : prev.filter((id) => id !== m.user_id)
+                                        );
+                                      }}
+                                    />
+                                    <span>{label}</span>
+                                    <em>{m.role.toUpperCase()}</em>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {(() => {
+                      const visibleMeetings = activeMeetings.filter((mtg) =>
+                        canUserAccessMeeting(mtg, userId, isSelectedExactOwner)
+                      );
+                      if (visibleMeetings.length === 0) return null;
+                      return (
                       <div className="group-live-meetings-list">
-                        {activeMeetings.map((mtg) => {
+                        {visibleMeetings.map((mtg) => {
                           const hostInfo = resolveAuthor(mtg.host_id);
-                          const canEnd = mtg.host_id === userId || isSelectedExactOwner;
+                          const canEnd =
+                            mtg.host_id === userId ||
+                            mtg.started_by === userId ||
+                            isSelectedExactOwner;
                           const newTabHref = `${window.location.origin}/#story`;
                           const shareCallUrl = buildGroupMeetingShareUrl(selectedGroup.id, mtg.id);
                           const copyCallKey = `call-${mtg.id}`;
+                          const isScopedCall = Boolean(
+                            mtg.invited_user_ids && mtg.invited_user_ids.length > 0
+                          );
                           return (
                             <div className="group-live-meeting-banner" key={mtg.id}>
                               <div className="group-live-meeting-info">
@@ -2013,7 +2220,12 @@ export function GroupsModal({
                                     Live {mtg.mode === 'voice' ? 'Voice Call' : 'Video Meeting'}
                                     {mtg.title ? `: ${mtg.title}` : ''}
                                   </strong>
-                                  <span>Hosted by {hostInfo.label}</span>
+                                  <span>
+                                    Hosted by {hostInfo.label} ·{' '}
+                                    {isScopedCall
+                                      ? `${mtg.invited_user_ids!.length} selected member(s)`
+                                      : 'Whole Group'}
+                                  </span>
                                 </div>
                               </div>
                               <div className="group-live-meeting-actions">
@@ -2032,6 +2244,19 @@ export function GroupsModal({
                                   {copiedId === copyCallKey ? <Check size={11} /> : <Copy size={11} />}{' '}
                                   {copiedId === copyCallKey ? 'Copied Call Link' : 'Copy Call Link'}
                                 </button>
+                                {canEnd && (
+                                  <button
+                                    type="button"
+                                    className="share-chip"
+                                    disabled={postingCallMomentId === mtg.id}
+                                    onClick={() => void handlePostCallLinkToGroup(mtg)}
+                                  >
+                                    <Send size={11} />{' '}
+                                    {postingCallMomentId === mtg.id
+                                      ? 'Posting...'
+                                      : 'Post Call Link to Group'}
+                                  </button>
+                                )}
                                 <a
                                   href={newTabHref}
                                   target="_blank"
@@ -2056,7 +2281,8 @@ export function GroupsModal({
                           );
                         })}
                       </div>
-                    )}
+                      );
+                    })()}
                   </div>
 
                   {selectedGroupOccasions.length > 0 && (
@@ -2862,7 +3088,35 @@ export function GroupsModal({
                                 className="group-moment-story"
                                 onClick={() => setLightboxState({ momentId: moment.id, attachmentIndex: 0 })}
                               >
-                                {moment.story}
+                                {(() => {
+                                  const callRe = /(https?:\/\/[^\s]*?#group=[^\s&]+&meeting=[^\s]+|\/#group=[^\s&]+&meeting=[^\s]+)/g;
+                                  const parts = moment.story.split(callRe);
+                                  return parts.map((part, pIdx) => {
+                                    if (!part) return null;
+                                    const hashIdx = part.indexOf('#group=');
+                                    if (hashIdx !== -1 && !momentLinkScan.flagged) {
+                                      const qs = new URLSearchParams(part.slice(hashIdx + 1));
+                                      const gid = qs.get('group') ?? '';
+                                      const mid = qs.get('meeting') ?? '';
+                                      if (gid && mid) {
+                                        return (
+                                          <button
+                                            key={pIdx}
+                                            type="button"
+                                            className="inline-call-link-btn"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void openMeetingByLink(gid, mid);
+                                            }}
+                                          >
+                                            Join Live Call
+                                          </button>
+                                        );
+                                      }
+                                    }
+                                    return <span key={pIdx}>{part}</span>;
+                                  });
+                                })()}
                               </p>
                             )}
 
@@ -3699,14 +3953,10 @@ export function GroupsModal({
           currentUserDisplayName={profile.display_name || profile.email || 'You'}
           currentUserAvatarUrl={resolveAuthor(userId).avatarSrc}
           isGroupOwner={isSelectedExactOwner}
-          isOwnerOrHost={
-            joinedMeeting.host_id === userId ||
-            joinedMeeting.started_by === userId ||
-            isSelectedExactOwner
-          }
           resolveParticipant={resolveAuthor}
           onEndMeeting={handleEndMeeting}
           onLeave={() => setJoinedMeeting(null)}
+          onOpenMeetingLink={(gid, mid) => void openMeetingByLink(gid, mid)}
         />
       )}
     </motion.div>

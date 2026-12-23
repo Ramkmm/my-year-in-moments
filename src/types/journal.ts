@@ -199,6 +199,7 @@ export interface GroupMeetingRow {
   group_id: string;
   host_id: string;
   started_by?: string | null;
+  invited_user_ids?: string[] | null;
   mode: GroupMeetingMode;
   room_slug: string;
   title?: string | null;
