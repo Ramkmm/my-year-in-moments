@@ -1073,6 +1073,11 @@ export async function importLocalStoryToCloud(userId: string, localStory: Story)
   return yearbook.id;
 }
 
+const GROUP_SELECT =
+  'id, owner_id, name, description, category, avatar_path, banner_path, common_invite_code, created_at';
+const GROUP_SELECT_FALLBACK =
+  'id, owner_id, name, description, category, avatar_path, banner_path, created_at';
+
 export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> {
   const supabase = requireSupabase();
 
@@ -1084,22 +1089,38 @@ export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> 
   if (memErr) throw new Error(formatCloudError(memErr));
   const memberRows = (memberships ?? []) as GroupMemberRow[];
 
-  const { data: ownedGroups, error: ownErr } = await supabase
+  let ownRes = await supabase
     .from('private_groups')
-    .select('id, owner_id, name, description, category, avatar_path, banner_path, created_at')
-    .eq('owner_id', userId);
-
-  if (ownErr) throw new Error(formatCloudError(ownErr));
+    .select(GROUP_SELECT)
+    .eq('owner_id', userId)
+    .returns<PrivateGroupRow[]>();
+  if (ownRes.error && isMissingColumnError(ownRes.error)) {
+    ownRes = await supabase
+      .from('private_groups')
+      .select(GROUP_SELECT_FALLBACK)
+      .eq('owner_id', userId)
+      .returns<PrivateGroupRow[]>();
+  }
+  if (ownRes.error) throw new Error(formatCloudError(ownRes.error));
+  const ownedGroups = ownRes.data ?? [];
 
   const memberGroupIds = memberRows.map((m) => m.group_id);
   let joinedGroups: PrivateGroupRow[] = [];
   if (memberGroupIds.length > 0) {
-    const { data, error } = await supabase
+    let joinRes = await supabase
       .from('private_groups')
-      .select('id, owner_id, name, description, category, avatar_path, banner_path, created_at')
-      .in('id', memberGroupIds);
-    if (error) throw new Error(formatCloudError(error));
-    joinedGroups = (data ?? []) as PrivateGroupRow[];
+      .select(GROUP_SELECT)
+      .in('id', memberGroupIds)
+      .returns<PrivateGroupRow[]>();
+    if (joinRes.error && isMissingColumnError(joinRes.error)) {
+      joinRes = await supabase
+        .from('private_groups')
+        .select(GROUP_SELECT_FALLBACK)
+        .in('id', memberGroupIds)
+        .returns<PrivateGroupRow[]>();
+    }
+    if (joinRes.error) throw new Error(formatCloudError(joinRes.error));
+    joinedGroups = joinRes.data ?? [];
   }
 
   const byId = new Map<string, GroupWithRole>();
@@ -1121,7 +1142,7 @@ export async function createPrivateGroup(
   params: { name: string; description: string; category: EventCategory }
 ): Promise<PrivateGroupRow> {
   const supabase = requireSupabase();
-  const { data: group, error: groupErr } = await supabase
+  let groupRes = await supabase
     .from('private_groups')
     .insert({
       owner_id: userId,
@@ -1129,15 +1150,42 @@ export async function createPrivateGroup(
       description: params.description.trim() || null,
       category: params.category,
     })
-    .select('id, owner_id, name, description, category, avatar_path, banner_path, created_at')
+    .select(GROUP_SELECT)
     .single<PrivateGroupRow>();
 
-  if (groupErr || !group) {
-    throw new Error(formatCloudError(groupErr, 'group_create'));
+  if (groupRes.error && isMissingColumnError(groupRes.error)) {
+    groupRes = await supabase
+      .from('private_groups')
+      .insert({
+        owner_id: userId,
+        name: params.name.trim(),
+        description: params.description.trim() || null,
+        category: params.category,
+      })
+      .select(GROUP_SELECT_FALLBACK)
+      .single<PrivateGroupRow>();
+  }
+
+  if (groupRes.error || !groupRes.data) {
+    throw new Error(formatCloudError(groupRes.error, 'group_create'));
   }
 
   // Database trigger on_private_group_created automatically inserts (group_id, owner_id, 'owner') into group_members.
-  return group;
+  return groupRes.data;
+}
+
+export async function regenerateGroupCommonInviteCode(groupId: string): Promise<string> {
+  const supabase = requireSupabase();
+  const nextCode = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+  const { data, error } = await supabase
+    .from('private_groups')
+    .update({ common_invite_code: nextCode })
+    .eq('id', groupId)
+    .select('common_invite_code')
+    .single<{ common_invite_code: string | null }>();
+
+  if (error) throw new Error(formatCloudError(error, 'group'));
+  return data?.common_invite_code || nextCode;
 }
 
 export async function uploadGroupAvatar(
@@ -1706,13 +1754,219 @@ export async function createGroupMoment(
   return { moment, photos, replies: [] };
 }
 
+export async function uploadCallSharedFile(
+  groupId: string,
+  meetingId: string,
+  file: File
+): Promise<{
+  storagePath: string;
+  signedUrl: string;
+  mimeType: string;
+  sizeBytes: number;
+  fileName: string;
+}> {
+  if (file.size > MAX_GROUP_ATTACHMENT_BYTES) {
+    throw new Error(`"${file.name}" exceeds the 50 MB per-file limit (${formatBytes(file.size)}).`);
+  }
+
+  const supabase = requireSupabase();
+  const buffer = await file.arrayBuffer();
+  const mimeType = inferMimeType(file);
+  const blob = new Blob([buffer], { type: mimeType });
+  const safeBase =
+    file.name
+      .replace(/[^a-zA-Z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 64) || `attachment.${extensionForMime(mimeType, file.name)}`;
+  const storagePath = `groups/${groupId}/calls/${meetingId}/${crypto.randomUUID().slice(0, 8)}-${safeBase}`;
+
+  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
+    contentType: mimeType,
+    upsert: false,
+  });
+
+  if (uploadErr) {
+    throw new Error(formatCloudError(uploadErr, 'upload'));
+  }
+
+  const signed = await signStoragePaths([storagePath]);
+  return {
+    storagePath,
+    signedUrl: signed[storagePath] ?? '',
+    mimeType,
+    sizeBytes: blob.size,
+    fileName: file.name || safeBase,
+  };
+}
+
+export async function updateGroupMoment(
+  momentId: string,
+  params: {
+    title: string;
+    story: string;
+    category: EventCategory;
+    locationName: string;
+    happenedOn: string;
+  }
+): Promise<GroupMomentRow> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from('group_moments')
+    .update({
+      title: params.title.trim() || 'New moment',
+      story: params.story.trim(),
+      category: params.category,
+      location_name: params.locationName.trim() || null,
+      happened_on: params.happenedOn.trim() || null,
+    })
+    .eq('id', momentId)
+    .select('*')
+    .single<Record<string, unknown>>();
+
+  if (error || !data) throw new Error(formatCloudError(error, 'group'));
+  return normalizeGroupMomentRow(data);
+}
+
+export async function repostGroupMoment(
+  userId: string,
+  groupId: string,
+  sourceMoment: GroupMomentRow,
+  sourcePhotos: GroupMomentPhotoRow[],
+  overrides?: {
+    title?: string;
+    story?: string;
+    category?: EventCategory;
+    locationName?: string;
+    happenedOn?: string;
+  }
+): Promise<{ mode: 'bumped' | 'reposted'; moment: GroupMomentRow }> {
+  const supabase = requireSupabase();
+  const nextTitle = (overrides?.title ?? sourceMoment.title).trim() || 'New moment';
+  const nextStory = (overrides?.story ?? sourceMoment.story).trim();
+  const nextCategory = overrides?.category ?? sourceMoment.category;
+  const nextLocation = (overrides?.locationName ?? sourceMoment.location_name ?? '').trim() || null;
+  const nextHappenedOn = (overrides?.happenedOn ?? sourceMoment.happened_on ?? '').trim() || null;
+  const nowIso = new Date().toISOString();
+
+  // First attempt to bump the existing moment to the top (updating created_at alongside edits).
+  const bumpRes = await supabase
+    .from('group_moments')
+    .update({
+      title: nextTitle,
+      story: nextStory,
+      category: nextCategory,
+      location_name: nextLocation,
+      happened_on: nextHappenedOn,
+      created_at: nowIso,
+    })
+    .eq('id', sourceMoment.id)
+    .select('*')
+    .single<Record<string, unknown>>();
+
+  if (!bumpRes.error && bumpRes.data) {
+    const bumped = normalizeGroupMomentRow(bumpRes.data);
+    const prevTime = new Date(sourceMoment.created_at).getTime();
+    const nextTime = new Date(bumped.created_at).getTime();
+    if (!Number.isNaN(nextTime) && (Number.isNaN(prevTime) || nextTime > prevTime)) {
+      return { mode: 'bumped', moment: bumped };
+    }
+  }
+
+  // Fallback if created_at cannot be bumped in place: insert a fresh repost referencing existing attachments.
+  const basePayload = {
+    group_id: groupId,
+    title: nextTitle,
+    story: nextStory,
+    category: nextCategory,
+    location_name: nextLocation,
+    happened_on: nextHappenedOn,
+  };
+  const authorCandidates: Record<string, unknown>[] = [
+    { ...basePayload, author_id: userId },
+    { ...basePayload, created_by: userId },
+    { ...basePayload, owner_id: userId },
+    { ...basePayload, user_id: userId },
+    basePayload,
+  ];
+
+  let createdRaw: Record<string, unknown> | null = null;
+  let lastErr: unknown = null;
+  for (const payload of authorCandidates) {
+    const res = await supabase
+      .from('group_moments')
+      .insert(payload)
+      .select('*')
+      .single<Record<string, unknown>>();
+    if (!res.error && res.data) {
+      createdRaw = res.data;
+      break;
+    }
+    lastErr = res.error;
+    if (!isMissingColumnError(res.error)) {
+      throw new Error(formatCloudError(res.error, 'group'));
+    }
+  }
+
+  if (!createdRaw) {
+    throw new Error(formatCloudError(lastErr, 'group'));
+  }
+
+  const createdMoment = normalizeGroupMomentRow(createdRaw);
+  for (let idx = 0; idx < sourcePhotos.length; idx++) {
+    const ph = sourcePhotos[idx];
+    const photoPayloads: Record<string, unknown>[] = [
+      {
+        moment_id: createdMoment.id,
+        group_id: groupId,
+        owner_id: userId,
+        storage_path: ph.storage_path,
+        mime_type: ph.mime_type,
+        size_bytes: ph.size_bytes,
+        caption: ph.caption,
+        sort_order: idx,
+      },
+      {
+        moment_id: createdMoment.id,
+        owner_id: userId,
+        storage_path: ph.storage_path,
+        mime_type: ph.mime_type,
+        size_bytes: ph.size_bytes,
+        caption: ph.caption,
+        sort_order: idx,
+      },
+      {
+        moment_id: createdMoment.id,
+        storage_path: ph.storage_path,
+        mime_type: ph.mime_type,
+        size_bytes: ph.size_bytes,
+        sort_order: idx,
+      },
+    ];
+    for (const payload of photoPayloads) {
+      const pRes = await supabase.from('group_moment_photos').insert(payload);
+      if (!pRes.error) break;
+      if (!isMissingColumnError(pRes.error)) break;
+    }
+  }
+
+  return { mode: 'reposted', moment: createdMoment };
+}
+
 export async function deleteGroupMoment(momentId: string, photos: GroupMomentPhotoRow[]): Promise<void> {
   const supabase = requireSupabase();
   await supabase.from('group_moment_replies').delete().eq('moment_id', momentId);
   for (const photo of photos) {
     const { error: phErr } = await supabase.from('group_moment_photos').delete().eq('id', photo.id);
     if (phErr) throw new Error(formatCloudError(phErr, 'group'));
-    await supabase.storage.from(BUCKET).remove([photo.storage_path]).catch(() => {});
+    // Only delete the Storage object if no other group_moment_photos row (e.g. a repost) still references it.
+    const { data: remaining } = await supabase
+      .from('group_moment_photos')
+      .select('id')
+      .eq('storage_path', photo.storage_path)
+      .limit(1);
+    if (!remaining || remaining.length === 0) {
+      await supabase.storage.from(BUCKET).remove([photo.storage_path]).catch(() => {});
+    }
   }
 
   const { error } = await supabase.from('group_moments').delete().eq('id', momentId);

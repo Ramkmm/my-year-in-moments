@@ -19,9 +19,12 @@ import {
   MapPin,
   Maximize2,
   MessageSquare,
+  Pencil,
   Phone,
   PhoneOff,
   Plus,
+  RefreshCw,
+  Repeat2,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -56,11 +59,14 @@ import {
   formatCloudError,
   getLocalTodayIsoDate,
   inspectSuspiciousLinks,
+  regenerateGroupCommonInviteCode,
   removeGroupAvatar,
   removeGroupBanner,
+  repostGroupMoment,
   reportGroupContent,
   signStoragePaths,
   unblockGroupUser,
+  updateGroupMoment,
   updateGroupReportStatus,
   uploadGroupAvatar,
   uploadGroupBanner,
@@ -98,6 +104,7 @@ import {
   type GroupMeetingMode,
   type GroupMeetingRow,
   type GroupMemberProfile,
+  type GroupMomentRow,
   type GroupMomentWithPhotos,
   type GroupOccasionToday,
   type GroupWithRole,
@@ -304,9 +311,18 @@ export function GroupsModal({
   const replyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const [postingMoment, setPostingMoment] = useState(false);
 
-  // Replies state
+  // Replies & Moment Edit/Repost state
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [postingReplyId, setPostingReplyId] = useState<string>('');
+  const [editingMomentId, setEditingMomentId] = useState<string>('');
+  const [editMomentTitle, setEditMomentTitle] = useState<string>('');
+  const [editMomentCategory, setEditMomentCategory] = useState<EventCategory>('personal');
+  const [editMomentDate, setEditMomentDate] = useState<string>('');
+  const [editMomentLocation, setEditMomentLocation] = useState<string>('');
+  const [editMomentStory, setEditMomentStory] = useState<string>('');
+  const [savingMomentEdit, setSavingMomentEdit] = useState<boolean>(false);
+  const [repostingMomentId, setRepostingMomentId] = useState<string>('');
+  const [regeneratingCommonCode, setRegeneratingCommonCode] = useState<boolean>(false);
 
   // Lightbox state
   const [lightboxState, setLightboxState] = useState<{ momentId: string; attachmentIndex: number } | null>(null);
@@ -541,6 +557,7 @@ export function GroupsModal({
       }
       setConfirmBlockUserId('');
       setReportPickerKey('');
+      setEditingMomentId('');
       setLightboxState(null);
       setBannerLightboxOpen(false);
       setBannerPosPct(readGroupBannerPositionPct(selectedGroupId));
@@ -1010,6 +1027,94 @@ export function GroupsModal({
       onStorageChanged?.();
     } catch (err) {
       setError(formatCloudError(err, 'group'));
+    }
+  };
+
+  const startEditingMoment = (moment: GroupMomentRow) => {
+    setError('');
+    setNotice('');
+    setEditingMomentId(moment.id);
+    setEditMomentTitle(moment.title);
+    setEditMomentCategory(moment.category);
+    setEditMomentDate(moment.happened_on ?? '');
+    setEditMomentLocation(moment.location_name ?? '');
+    setEditMomentStory(moment.story ?? '');
+  };
+
+  const handleSaveMomentEdit = async (e: FormEvent, moment: GroupMomentRow) => {
+    e.preventDefault();
+    if (!selectedGroup) return;
+    if (!editMomentTitle.trim() && !editMomentStory.trim()) {
+      setError('Add a title or memory text before saving.');
+      return;
+    }
+    setError('');
+    setNotice('');
+    setSavingMomentEdit(true);
+    try {
+      await updateGroupMoment(moment.id, {
+        title: editMomentTitle,
+        story: editMomentStory,
+        category: editMomentCategory,
+        locationName: editMomentLocation,
+        happenedOn: editMomentDate,
+      });
+      setEditingMomentId('');
+      setNotice('Updated group moment.');
+      await loadDetails(selectedGroup.id, isSelectedExactOwner);
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setSavingMomentEdit(false);
+    }
+  };
+
+  const handleRepostMoment = async (item: GroupMomentWithPhotos, useEditDraft: boolean) => {
+    if (!selectedGroup) return;
+    setError('');
+    setNotice('');
+    setRepostingMomentId(item.moment.id);
+    try {
+      await repostGroupMoment(
+        userId,
+        selectedGroup.id,
+        item.moment,
+        item.photos,
+        useEditDraft
+          ? {
+              title: editMomentTitle,
+              story: editMomentStory,
+              category: editMomentCategory,
+              locationName: editMomentLocation,
+              happenedOn: editMomentDate,
+            }
+          : undefined
+      );
+      setEditingMomentId('');
+      setNotice('Reposted moment to top of Group Moments.');
+      await loadDetails(selectedGroup.id, isSelectedExactOwner);
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setRepostingMomentId('');
+    }
+  };
+
+  const handleRegenerateCommonCode = async () => {
+    if (!selectedGroup || !isSelectedExactOwner) return;
+    setError('');
+    setNotice('');
+    setRegeneratingCommonCode(true);
+    try {
+      const nextCode = await regenerateGroupCommonInviteCode(selectedGroup.id);
+      setGroups((prev) =>
+        prev.map((g) => (g.id === selectedGroup.id ? { ...g, common_invite_code: nextCode } : g))
+      );
+      setNotice('Generated a fresh Common Group Invite Link.');
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setRegeneratingCommonCode(false);
     }
   };
 
@@ -2390,6 +2495,20 @@ export function GroupsModal({
                                 >
                                   <Maximize2 size={12} /> View
                                 </button>
+                                {canDelete && (
+                                  <button
+                                    type="button"
+                                    className="remove-photo"
+                                    aria-label={`Edit ${moment.title}`}
+                                    onClick={() =>
+                                      editingMomentId === moment.id
+                                        ? setEditingMomentId('')
+                                        : startEditingMoment(moment)
+                                    }
+                                  >
+                                    <Pencil size={12} /> Edit
+                                  </button>
+                                )}
                                 {moment.author_id !== userId &&
                                   (reportedTargetKeys[`moment:${moment.id}`] ? (
                                     <span className="reported-pill" aria-label="Moment reported">
@@ -2444,6 +2563,81 @@ export function GroupsModal({
                                   Cancel
                                 </button>
                               </div>
+                            )}
+
+                            {editingMomentId === moment.id && canDelete && (
+                              <form
+                                className="group-moment-edit-form"
+                                onSubmit={(e) => void handleSaveMomentEdit(e, moment)}
+                              >
+                                <div className="group-moment-row">
+                                  <input
+                                    type="text"
+                                    placeholder="Moment title"
+                                    value={editMomentTitle}
+                                    onChange={(e) => setEditMomentTitle(e.target.value)}
+                                  />
+                                  <select
+                                    value={editMomentCategory}
+                                    onChange={(e) => setEditMomentCategory(e.target.value as EventCategory)}
+                                  >
+                                    {GROUP_CATEGORIES.map((c) => (
+                                      <option key={c.value} value={c.value}>
+                                        {c.label}
+                                      </option>
+                                    ))}
+                                    {!GROUP_CATEGORIES.some((c) => c.value === editMomentCategory) && (
+                                      <option value={editMomentCategory}>
+                                        {categoryLabel(editMomentCategory)}
+                                      </option>
+                                    )}
+                                  </select>
+                                </div>
+                                <div className="group-moment-row">
+                                  <input
+                                    type="date"
+                                    value={editMomentDate}
+                                    onChange={(e) => setEditMomentDate(e.target.value)}
+                                  />
+                                  <input
+                                    type="text"
+                                    placeholder="Location (optional)"
+                                    value={editMomentLocation}
+                                    onChange={(e) => setEditMomentLocation(e.target.value)}
+                                  />
+                                </div>
+                                <textarea
+                                  rows={3}
+                                  placeholder="Update your story or celebration message..."
+                                  value={editMomentStory}
+                                  onChange={(e) => setEditMomentStory(e.target.value)}
+                                />
+                                <div className="group-moment-edit-actions">
+                                  <button
+                                    type="submit"
+                                    className="button button-dark"
+                                    disabled={savingMomentEdit || repostingMomentId === moment.id}
+                                  >
+                                    {savingMomentEdit ? 'Saving...' : 'Save changes'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="share-chip"
+                                    disabled={savingMomentEdit || repostingMomentId === moment.id}
+                                    onClick={() => void handleRepostMoment(item, true)}
+                                  >
+                                    <Repeat2 size={12} />{' '}
+                                    {repostingMomentId === moment.id ? 'Reposting...' : 'Repost to Top'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="remove-photo"
+                                    onClick={() => setEditingMomentId('')}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </form>
                             )}
 
                             <button
@@ -2945,27 +3139,112 @@ export function GroupsModal({
                     </div>
                   )}
 
-                  {(selectedGroup.role === 'owner' || selectedGroup.role === 'admin') && (
+                  {(selectedGroup.role === 'owner' || selectedGroup.role === 'admin') && (() => {
+                    const commonCode = selectedGroup.common_invite_code?.trim() ?? '';
+                    const commonInviteUrl = commonCode
+                      ? `${window.location.origin}/invite/${commonCode}`
+                      : '';
+                    const commonShareBody = commonInviteUrl
+                      ? `You're invited to join "${selectedGroup.name}" on Moments365days!\n\nOpen this group invite link: ${commonInviteUrl}\nOr paste group code: ${commonCode}`
+                      : '';
+                    const commonWaHref = commonShareBody
+                      ? `https://wa.me/?text=${encodeURIComponent(commonShareBody)}`
+                      : '';
+                    const commonMailHref = commonShareBody
+                      ? `mailto:?subject=${encodeURIComponent(
+                          `Join "${selectedGroup.name}" on Moments365days`
+                        )}&body=${encodeURIComponent(commonShareBody)}`
+                      : '';
+
+                    return (
                     <>
                       <div className="groups-section-title" style={{ marginTop: 18 }}>
                         Invite members
                       </div>
-                      <p className="groups-muted" style={{ marginBottom: 8 }}>
-                        Creating an invite generates a shareable link and token below. Automatic server email is not
-                        enabled yet—send the invite directly using Copy, WhatsApp, or Email.
-                      </p>
-                      <form className="group-invite-join" onSubmit={(e) => void handleSendInvite(e)}>
-                        <input
-                          type="email"
-                          placeholder="friend@example.com"
-                          value={inviteEmail}
-                          onChange={(e) => setInviteEmail(e.target.value)}
-                          required
-                        />
-                        <button type="submit" className="button button-dark" disabled={inviting}>
-                          <Mail size={13} /> {inviting ? 'Creating...' : 'Create invite'}
-                        </button>
-                      </form>
+
+                      <div className="common-invite-card">
+                        <div className="common-invite-head">
+                          <strong>Common Group Invite Link</strong>
+                          <span>Share one reusable link with family, classmates, or friends—no email needed.</span>
+                        </div>
+                        {commonInviteUrl ? (
+                          <>
+                            <div className="invite-code-line">
+                              <span>Link:</span> <code>{commonInviteUrl}</code>
+                            </div>
+                            <div className="invite-code-line">
+                              <span>Code:</span> <code>{commonCode}</code>
+                            </div>
+                            <div className="invite-row-actions">
+                              <button
+                                type="button"
+                                className="share-chip"
+                                onClick={() => void copyText(commonInviteUrl, 'common-link')}
+                              >
+                                {copiedId === 'common-link' ? <Check size={12} /> : <Copy size={12} />}
+                                {copiedId === 'common-link' ? 'Copied link' : 'Copy link'}
+                              </button>
+                              <a
+                                className="share-chip"
+                                href={commonWaHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                Share via WhatsApp
+                              </a>
+                              <a className="share-chip" href={commonMailHref}>
+                                Share via Email
+                              </a>
+                              {isSelectedExactOwner && (
+                                <button
+                                  type="button"
+                                  className="share-chip"
+                                  disabled={regeneratingCommonCode}
+                                  onClick={() => void handleRegenerateCommonCode()}
+                                >
+                                  <RefreshCw size={12} />{' '}
+                                  {regeneratingCommonCode ? 'Rotating...' : 'Regenerate link'}
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        ) : (
+                          <div className="invite-row-actions" style={{ marginTop: 6 }}>
+                            {isSelectedExactOwner ? (
+                              <button
+                                type="button"
+                                className="button button-dark"
+                                disabled={regeneratingCommonCode}
+                                onClick={() => void handleRegenerateCommonCode()}
+                              >
+                                <RefreshCw size={13} />{' '}
+                                {regeneratingCommonCode ? 'Generating...' : 'Generate common invite link'}
+                              </button>
+                            ) : (
+                              <span className="groups-muted">Common invite link unavailable for this group.</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <details className="optional-individual-invite">
+                        <summary>Optional: Create individual email invite</summary>
+                        <p className="groups-muted" style={{ margin: '8px 0' }}>
+                          Generate a single-recipient invite token tracked below (no automatic server email is sent).
+                        </p>
+                        <form className="group-invite-join" onSubmit={(e) => void handleSendInvite(e)}>
+                          <input
+                            type="email"
+                            placeholder="friend@example.com"
+                            value={inviteEmail}
+                            onChange={(e) => setInviteEmail(e.target.value)}
+                            required
+                          />
+                          <button type="submit" className="button button-dark" disabled={inviting}>
+                            <Mail size={13} /> {inviting ? 'Creating...' : 'Create invite'}
+                          </button>
+                        </form>
+                      </details>
                       {invites.length > 0 && (
                         <div className="invites-list">
                           {invites.map((inv) => {
@@ -3024,7 +3303,8 @@ export function GroupsModal({
                         </div>
                       )}
                     </>
-                  )}
+                    );
+                  })()}
                 </>
               )}
             </div>

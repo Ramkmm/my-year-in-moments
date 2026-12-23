@@ -188,6 +188,7 @@ export interface PrivateGroupRow {
   category: EventCategory;
   avatar_path: string | null;
   banner_path?: string | null;
+  common_invite_code?: string | null;
   created_at: string;
 }
 

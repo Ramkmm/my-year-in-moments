@@ -670,9 +670,16 @@ html,body,main{overflow-x:clip;max-width:100%}
   .group-banner-drag-hint{display:none}
 }
 
-.webrtc-call-modal{width:min(96vw,980px);max-height:calc(100dvh - 24px);background:#16131f;color:#f1ede5;border:1px solid rgba(255,255,255,.16);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 32px 100px #000c}
+.webrtc-call-modal{width:min(96vw,1060px);max-height:calc(100dvh - 24px);background:#16131f;color:#f1ede5;border:1px solid rgba(255,255,255,.16);display:flex;flex-direction:column;overflow:hidden;box-shadow:0 32px 100px #000c}
+.webrtc-call-modal.with-chat{width:min(96vw,1220px)}
 .webrtc-call-notice{margin:10px 16px 0;padding:10px 12px;background:rgba(242,201,119,.12);border:1px solid rgba(242,201,119,.35);color:#f9e6ba;font-size:12px;line-height:1.5;border-radius:2px}
-.webrtc-grid{padding:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;overflow-y:auto;flex:1 1 auto;min-height:240px;align-content:start}
+.webrtc-body{display:flex;flex:1 1 auto;min-height:0;overflow:hidden}
+.webrtc-main-stage{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;overflow-y:auto}
+.webrtc-presentation-stage{padding:14px 16px 4px}
+.webrtc-stage-tile{aspect-ratio:16/9;max-height:min(52dvh,460px);width:100%;border-color:rgba(242,201,119,.55);background:#0c0a12}
+.webrtc-tile-video.contain{object-fit:contain}
+.webrtc-grid{padding:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;flex:1 1 auto;min-height:200px;align-content:start}
+.webrtc-grid.compact-strip{padding:10px 16px 14px;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));min-height:0;flex:0 0 auto}
 .webrtc-tile{position:relative;aspect-ratio:16/10;background:#1e1a2a;border:1px solid rgba(255,255,255,.14);overflow:hidden;display:flex;align-items:center;justify-content:center;transition:border-color .18s ease,box-shadow .18s ease}
 .webrtc-tile.is-speaking{border-color:#22c55e;box-shadow:0 0 0 2px rgba(34,197,94,.35)}
 .webrtc-tile-video{width:100%;height:100%;object-fit:cover;display:block;background:#0e0c14}
@@ -686,14 +693,59 @@ html,body,main{overflow-x:clip;max-width:100%}
 .webrtc-tile-badges{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .webrtc-badge{display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:2px;font-size:10px;background:rgba(255,255,255,.14);color:#f1ede5}
 .webrtc-badge.muted{background:rgba(220,38,38,.25);border:1px solid rgba(252,165,165,.45);color:#fecaca}
+.webrtc-badge.presenting{background:rgba(242,201,119,.22);border:1px solid rgba(242,201,119,.55);color:#f9e6ba}
 .webrtc-controls-bar{padding:12px 16px;border-top:1px solid rgba(255,255,255,.12);background:#12101a;display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap}
 .webrtc-ctrl-btn{display:inline-flex;align-items:center;gap:6px;padding:9px 14px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.08);color:#f1ede5;font-size:12px;cursor:pointer;border-radius:2px;transition:background .15s ease,border-color .15s ease}
 .webrtc-ctrl-btn:hover{background:rgba(255,255,255,.16)}
 .webrtc-ctrl-btn.off,.webrtc-ctrl-btn.is-off{background:rgba(220,38,38,.22);border-color:rgba(252,165,165,.45);color:#fecaca}
+.webrtc-ctrl-btn.is-presenting{background:rgba(242,201,119,.24);border-color:rgba(242,201,119,.65);color:#f9e6ba}
+.webrtc-ctrl-btn.is-active{background:rgba(200,180,244,.22);border-color:rgba(200,180,244,.6);color:#f3ebff}
+.webrtc-chat-badge{display:inline-flex;align-items:center;justify-content:center;min-width:17px;height:17px;padding:0 5px;border-radius:999px;background:#16a34a;color:#fff;font-size:10px;font-weight:700}
 .webrtc-leave-btn{display:inline-flex;align-items:center;gap:6px;padding:9px 14px;border:1px solid rgba(252,165,165,.5);background:#b91c1c;color:#fff;font-size:12px;font-weight:600;cursor:pointer;border-radius:2px}
 .webrtc-leave-btn:hover{background:#dc2626}
 .webrtc-end-btn{display:inline-flex;align-items:center;gap:6px;padding:9px 14px;border:1px solid rgba(242,201,119,.45);background:rgba(242,201,119,.16);color:#f9e6ba;font-size:12px;font-weight:600;cursor:pointer;border-radius:2px}
 .webrtc-end-btn:hover{background:rgba(242,201,119,.26)}
+
+.webrtc-side-drawer{width:340px;flex:0 0 340px;border-left:1px solid rgba(255,255,255,.14);background:#12101a;display:flex;flex-direction:column;min-height:0}
+.webrtc-drawer-head{padding:11px 14px;border-bottom:1px solid rgba(255,255,255,.1);display:flex;align-items:center;justify-content:space-between;font-size:12px}
+.webrtc-chat-messages{flex:1 1 auto;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:10px;min-height:180px}
+.webrtc-chat-empty{margin:12px 0;font-size:12px;line-height:1.55;color:#a99fbc}
+.webrtc-chat-bubble{padding:9px 10px;border-radius:3px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);display:flex;flex-direction:column;gap:5px}
+.webrtc-chat-bubble.self{background:rgba(200,180,244,.14);border-color:rgba(200,180,244,.32)}
+.webrtc-chat-meta{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:10px;color:#c9bedb}
+.webrtc-chat-meta strong{color:#f1ede5}
+.webrtc-chat-text{margin:0;font-size:12px;line-height:1.5;color:#f1ede5;overflow-wrap:anywhere;white-space:pre-wrap}
+.webrtc-chat-warning{display:flex;align-items:flex-start;gap:6px;padding:6px 8px;background:rgba(220,38,38,.2);border:1px solid rgba(252,165,165,.45);color:#fecaca;font-size:11px;line-height:1.4;border-radius:2px}
+.webrtc-chat-media img,.webrtc-chat-media video{width:100%;max-height:170px;object-fit:cover;border-radius:2px;display:block;background:#09080e}
+.webrtc-chat-file-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;font-size:11px;color:#d6cfe2}
+.webrtc-chat-file-row>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.webrtc-chat-file-card{display:flex;flex-direction:column;gap:7px}
+.webrtc-chat-file-info{display:flex;align-items:center;gap:8px}
+.webrtc-chat-file-info>div{display:flex;flex-direction:column;min-width:0}
+.webrtc-chat-file-info strong{font-size:11px;color:#f1ede5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.webrtc-chat-file-info span{font-size:10px;color:#b8b0c4}
+.webrtc-file-badge{padding:3px 6px;border-radius:2px;background:rgba(242,201,119,.2);border:1px solid rgba(242,201,119,.45);color:#f9e6ba;font-size:9px;font-weight:700;flex-shrink:0}
+.webrtc-chat-file-actions{display:flex;gap:6px;flex-wrap:wrap}
+.webrtc-chat-error{margin:0 12px 6px;padding:6px 8px;background:rgba(220,38,38,.2);border:1px solid rgba(252,165,165,.45);color:#fecaca;font-size:11px;border-radius:2px}
+.webrtc-chat-compose{padding:10px 12px;border-top:1px solid rgba(255,255,255,.1);display:flex;align-items:center;gap:6px}
+.webrtc-chat-compose input[type='text']{flex:1 1 auto;min-width:0;padding:8px 10px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.18);color:#f1ede5;font-size:12px;border-radius:2px}
+.webrtc-attach-btn,.webrtc-send-btn{padding:8px 10px;flex-shrink:0}
+
+.group-moment-edit-form{margin:10px 0 12px;padding:12px;background:#faf7f2;border:1px solid #dfd6c7;border-radius:2px;display:flex;flex-direction:column;gap:8px}
+.group-moment-edit-form input,.group-moment-edit-form select,.group-moment-edit-form textarea{width:100%;padding:8px 10px;border:1px solid #cfc4b2;background:#fff;color:#211c25;font-size:12px;font-family:inherit}
+.group-moment-edit-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+
+.common-invite-card{padding:12px 14px;border:1px solid #cbbbe2;background:#f7f3fc;border-radius:2px;display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
+.common-invite-head{display:flex;flex-direction:column;gap:2px}
+.common-invite-head strong{font-size:13px;color:#211c25}
+.common-invite-head span{font-size:11px;color:#5a4d6b}
+.optional-individual-invite{margin-bottom:10px;padding:8px 10px;border:1px dashed #d6ccbf;border-radius:2px;background:#fcfaf6}
+.optional-individual-invite>summary{cursor:pointer;font-size:11px;font-weight:700;letter-spacing:.05em;color:#55485f;text-transform:uppercase}
+
+@media(max-width:860px){
+  .webrtc-body.chat-open{flex-direction:column}
+  .webrtc-side-drawer{width:100%;flex:0 0 auto;max-height:42dvh;border-left:0;border-top:1px solid rgba(255,255,255,.14)}
+}
 @media(max-width:600px){
   .webrtc-grid{grid-template-columns:1fr;padding:12px}
   .webrtc-controls-bar{justify-content:stretch}
