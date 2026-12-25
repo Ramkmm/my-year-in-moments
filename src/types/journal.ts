@@ -52,6 +52,7 @@ export interface PlanLimitRow {
   can_create_groups: boolean;
   monthly_price_inr: number;
   yearly_price_inr: number;
+  original_yearly_price_inr: number;
   can_set_group_banner: boolean;
   can_host_group_meetings: boolean;
   can_use_group_memes: boolean;
@@ -69,6 +70,7 @@ export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
     can_create_groups: false,
     monthly_price_inr: 0,
     yearly_price_inr: 0,
+    original_yearly_price_inr: 0,
     can_set_group_banner: false,
     can_host_group_meetings: false,
     can_use_group_memes: false,
@@ -84,6 +86,7 @@ export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
     can_create_groups: true,
     monthly_price_inr: 39,
     yearly_price_inr: 365,
+    original_yearly_price_inr: 730,
     can_set_group_banner: true,
     can_host_group_meetings: false,
     can_use_group_memes: false,
@@ -99,6 +102,7 @@ export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
     can_create_groups: true,
     monthly_price_inr: 79,
     yearly_price_inr: 749,
+    original_yearly_price_inr: 1500,
     can_set_group_banner: true,
     can_host_group_meetings: true,
     can_use_group_memes: true,
@@ -125,8 +129,30 @@ export interface ProfileRow {
   group_notifications_enabled: boolean | null;
   plan: PlanTier;
   storage_used_bytes: number;
+  affiliate_code?: string | null;
+  referred_by?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface AffiliateReferralRow {
+  id: string;
+  referrer_id: string;
+  referred_user_id: string;
+  referred_email?: string | null;
+  plan_purchased?: string | null;
+  status?: string | null;
+  commission_inr: number;
+  created_at: string;
+}
+
+export interface AffiliateSummary {
+  totalInvitedSignups: number;
+  convertedUpgrades: number;
+  proConversions: number;
+  primeConversions: number;
+  totalCommissionInr: number;
+  referrals: AffiliateReferralRow[];
 }
 
 export interface SubscriptionRow {
@@ -239,6 +265,49 @@ export interface GroupInviteRow {
   created_at: string;
 }
 
+export type TextStyleWeight = 'bold' | 'normal';
+export type TextStyleSize = 'small' | 'normal' | 'large';
+export type TextStyleFont = 'sans' | 'serif' | 'mono';
+
+export interface MomentTextStyle {
+  weight: TextStyleWeight;
+  size: TextStyleSize;
+  font: TextStyleFont;
+  color: string;
+}
+
+export const DEFAULT_MOMENT_TEXT_STYLE: MomentTextStyle = {
+  weight: 'normal',
+  size: 'normal',
+  font: 'sans',
+  color: '#16111f',
+};
+
+export const TEXT_STYLE_COLOR_SWATCHES: { id: string; label: string; color: string }[] = [
+  { id: 'ink', label: 'Bright Ink', color: '#16111f' },
+  { id: 'gold', label: 'Gold', color: '#b45309' },
+  { id: 'emerald', label: 'Emerald', color: '#047857' },
+  { id: 'sky', label: 'Sky Blue', color: '#0369a1' },
+  { id: 'rose', label: 'Rose', color: '#be123c' },
+  { id: 'violet', label: 'Violet', color: '#6d28d9' },
+];
+
+export function normalizeMomentTextStyle(raw: unknown): MomentTextStyle | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const weight: TextStyleWeight = obj.weight === 'bold' ? 'bold' : 'normal';
+  const size: TextStyleSize =
+    obj.size === 'small' || obj.size === 'large' ? obj.size : 'normal';
+  const font: TextStyleFont =
+    obj.font === 'serif' || obj.font === 'mono' ? obj.font : 'sans';
+  const rawColor = typeof obj.color === 'string' ? obj.color.trim() : '';
+  const color =
+    /^#[0-9a-fA-F]{3,8}$/.test(rawColor) && rawColor.toLowerCase() !== '#ffffff' && rawColor.toLowerCase() !== '#fff'
+      ? rawColor
+      : DEFAULT_MOMENT_TEXT_STYLE.color;
+  return { weight, size, font, color };
+}
+
 export interface GroupMomentRow {
   id: string;
   group_id: string;
@@ -248,6 +317,7 @@ export interface GroupMomentRow {
   category: EventCategory;
   location_name: string | null;
   happened_on: string | null;
+  text_style?: MomentTextStyle | null;
   created_at: string;
 }
 
@@ -267,6 +337,7 @@ export interface GroupMomentReplyRow {
   moment_id: string;
   author_id: string;
   body: string;
+  text_style?: MomentTextStyle | null;
   created_at: string;
 }
 

@@ -1,4 +1,5 @@
 import {
+  DEFAULT_MOMENT_TEXT_STYLE,
   MAX_GROUP_ATTACHMENT_BYTES,
   categoryLabel,
   formatBytes,
@@ -6,7 +7,10 @@ import {
   getAttachmentKind,
   getMomentAttachments,
   normalizeEventCategory,
+  normalizeMomentTextStyle,
   pad2,
+  type AffiliateReferralRow,
+  type AffiliateSummary,
   type ChapterAttachment,
   type ChapterRow,
   type CloudYearbookBundle,
@@ -28,6 +32,7 @@ import {
   type Moment,
   type MomentPhotoRow,
   type MomentScope,
+  type MomentTextStyle,
   type OccasionType,
   type OtherOccasion,
   type PlanLimitRow,
@@ -47,8 +52,40 @@ import {
 import { requireSupabase } from './supabase';
 
 const BUCKET = 'moments';
-const PROFILE_SELECT =
+const BASE_PROFILE_SELECT =
   'id, email, display_name, avatar_url, date_of_birth, marriage_anniversary, other_occasions, group_notifications_enabled, plan, storage_used_bytes, created_at, updated_at';
+const PROFILE_SELECT = `${BASE_PROFILE_SELECT}, affiliate_code, referred_by`;
+const REFERRAL_STORAGE_KEY = 'm365_ref_code';
+
+export function captureReferralCodeFromUrl(): string {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('ref')?.trim() ?? '';
+    if (raw) {
+      localStorage.setItem(REFERRAL_STORAGE_KEY, raw);
+      return raw;
+    }
+    return localStorage.getItem(REFERRAL_STORAGE_KEY)?.trim() ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function getStoredReferralCode(): string {
+  try {
+    return localStorage.getItem(REFERRAL_STORAGE_KEY)?.trim() ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function clearStoredReferralCode(): void {
+  try {
+    localStorage.removeItem(REFERRAL_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
 
 function normalizeProfileRow(raw: ProfileRow): ProfileRow {
   const rawOccasions = Array.isArray(raw.other_occasions) ? raw.other_occasions : [];
@@ -65,6 +102,8 @@ function normalizeProfileRow(raw: ProfileRow): ProfileRow {
     marriage_anniversary: raw.marriage_anniversary ?? null,
     other_occasions,
     group_notifications_enabled: Boolean(raw.group_notifications_enabled),
+    affiliate_code: raw.affiliate_code ?? null,
+    referred_by: raw.referred_by ?? null,
   };
 }
 
@@ -738,6 +777,16 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
     .eq('id', userId)
     .maybeSingle<ProfileRow>();
 
+  if (profileErr && isMissingColumnError(profileErr)) {
+    const fallbackRes = await supabase
+      .from('profiles')
+      .select(BASE_PROFILE_SELECT)
+      .eq('id', userId)
+      .maybeSingle<ProfileRow>();
+    profile = fallbackRes.data;
+    profileErr = fallbackRes.error;
+  }
+
   // Signup trigger creates profiles asynchronously; retry briefly once if not visible yet.
   if (!profile && !profileErr) {
     await new Promise((r) => setTimeout(r, 450));
@@ -746,8 +795,18 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       .select(PROFILE_SELECT)
       .eq('id', userId)
       .maybeSingle<ProfileRow>();
-    profile = retry.data;
-    profileErr = retry.error;
+    if (retry.error && isMissingColumnError(retry.error)) {
+      const retryBase = await supabase
+        .from('profiles')
+        .select(BASE_PROFILE_SELECT)
+        .eq('id', userId)
+        .maybeSingle<ProfileRow>();
+      profile = retryBase.data;
+      profileErr = retryBase.error;
+    } else {
+      profile = retry.data;
+      profileErr = retry.error;
+    }
   }
 
   if (profileErr) throw new Error(formatCloudError(profileErr));
@@ -771,6 +830,7 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       can_create_groups: false,
       monthly_price_inr: 0,
       yearly_price_inr: 0,
+      original_yearly_price_inr: 0,
       can_set_group_banner: false,
       can_host_group_meetings: false,
       can_use_group_memes: false,
@@ -786,6 +846,7 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       can_create_groups: true,
       monthly_price_inr: 39,
       yearly_price_inr: 365,
+      original_yearly_price_inr: 730,
       can_set_group_banner: true,
       can_host_group_meetings: false,
       can_use_group_memes: false,
@@ -801,6 +862,7 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       can_create_groups: true,
       monthly_price_inr: 79,
       yearly_price_inr: 749,
+      original_yearly_price_inr: 1500,
       can_set_group_banner: true,
       can_host_group_meetings: true,
       can_use_group_memes: true,
@@ -827,6 +889,18 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       !Number.isNaN(Number(raw.max_file_size_bytes))
         ? Number(raw.max_file_size_bytes)
         : base.max_file_size_bytes;
+    const parsedYearly =
+      raw.yearly_price_inr !== undefined &&
+      raw.yearly_price_inr !== null &&
+      !Number.isNaN(Number(raw.yearly_price_inr))
+        ? Number(raw.yearly_price_inr)
+        : base.yearly_price_inr;
+    const parsedOrigYearly =
+      raw.original_yearly_price_inr !== undefined &&
+      raw.original_yearly_price_inr !== null &&
+      !Number.isNaN(Number(raw.original_yearly_price_inr))
+        ? Number(raw.original_yearly_price_inr)
+        : base.original_yearly_price_inr;
     fallbackLimits[tier] = {
       tier,
       storage_limit_bytes:
@@ -837,8 +911,8 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
         typeof raw.can_create_groups === 'boolean' ? raw.can_create_groups : base.can_create_groups,
       monthly_price_inr:
         typeof raw.monthly_price_inr === 'number' ? raw.monthly_price_inr : base.monthly_price_inr,
-      yearly_price_inr:
-        typeof raw.yearly_price_inr === 'number' ? raw.yearly_price_inr : base.yearly_price_inr,
+      yearly_price_inr: parsedYearly,
+      original_yearly_price_inr: parsedOrigYearly,
       can_set_group_banner:
         typeof raw.can_set_group_banner === 'boolean'
           ? raw.can_set_group_banner
@@ -937,15 +1011,106 @@ export async function updateUserProfile(
   }
 
   // Never update plan or storage_used_bytes from the client.
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from('profiles')
     .update(updateFields)
     .eq('id', userId)
     .select(PROFILE_SELECT)
     .single<ProfileRow>();
 
+  if (error && isMissingColumnError(error)) {
+    const retry = await supabase
+      .from('profiles')
+      .update(updateFields)
+      .eq('id', userId)
+      .select(BASE_PROFILE_SELECT)
+      .single<ProfileRow>();
+    data = retry.data;
+    error = retry.error;
+  }
+
   if (error || !data) throw new Error(formatCloudError(error));
   return normalizeProfileRow(data);
+}
+
+export async function fetchAffiliateSummary(userId: string): Promise<AffiliateSummary> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from('affiliate_referrals')
+    .select('*')
+    .eq('referrer_id', userId)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    if (
+      isMissingColumnError(error) ||
+      String(error.message ?? '').toLowerCase().includes('affiliate_referrals')
+    ) {
+      return {
+        totalInvitedSignups: 0,
+        convertedUpgrades: 0,
+        proConversions: 0,
+        primeConversions: 0,
+        totalCommissionInr: 0,
+        referrals: [],
+      };
+    }
+    throw new Error(formatCloudError(error));
+  }
+
+  let proConversions = 0;
+  let primeConversions = 0;
+  let convertedUpgrades = 0;
+  let totalCommissionInr = 0;
+
+  const referrals: AffiliateReferralRow[] = ((data ?? []) as Record<string, unknown>[]).map((raw) => {
+    const planRaw = String(raw.plan_purchased ?? raw.upgraded_plan ?? raw.plan ?? raw.tier ?? '')
+      .trim()
+      .toLowerCase();
+    const statusRaw = String(raw.status ?? '').trim().toLowerCase();
+    const dbComm = Number(raw.commission_inr ?? raw.commission_amount_inr ?? 0);
+    const isPro = planRaw === 'pro';
+    const isPrime = planRaw === 'prime';
+    const isConverted =
+      isPro ||
+      isPrime ||
+      statusRaw === 'converted' ||
+      statusRaw === 'paid' ||
+      (Number.isFinite(dbComm) && dbComm > 0);
+
+    const computedComm =
+      Number.isFinite(dbComm) && dbComm > 0 ? dbComm : isPro ? 182.5 : isPrime ? 374.5 : 0;
+
+    if (isConverted) convertedUpgrades += 1;
+    if (isPro) proConversions += 1;
+    if (isPrime) primeConversions += 1;
+    totalCommissionInr += computedComm;
+
+    return {
+      id: String(raw.id ?? ''),
+      referrer_id: String(raw.referrer_id ?? userId),
+      referred_user_id: String(raw.referred_user_id ?? raw.referee_id ?? ''),
+      referred_email:
+        typeof raw.referred_email === 'string'
+          ? raw.referred_email
+          : typeof raw.referee_email === 'string'
+            ? raw.referee_email
+            : null,
+      plan_purchased: planRaw || null,
+      status: statusRaw || (isConverted ? 'converted' : 'signed_up'),
+      commission_inr: computedComm,
+      created_at: String(raw.created_at ?? ''),
+    };
+  });
+
+  return {
+    totalInvitedSignups: referrals.length,
+    convertedUpgrades,
+    proConversions,
+    primeConversions,
+    totalCommissionInr: Math.round(totalCommissionInr * 100) / 100,
+    referrals,
+  };
 }
 
 export async function fetchUserYearbooks(userId: string): Promise<{
@@ -1988,6 +2153,7 @@ export function normalizeGroupMomentRow(raw: Record<string, unknown>): GroupMome
     category: normalizeEventCategory(typeof raw.category === 'string' ? raw.category : 'personal'),
     location_name: typeof raw.location_name === 'string' ? raw.location_name : null,
     happened_on: typeof raw.happened_on === 'string' ? raw.happened_on : null,
+    text_style: normalizeMomentTextStyle(raw.text_style),
     created_at: String(raw.created_at ?? ''),
   };
 }
@@ -2011,6 +2177,7 @@ export function normalizeGroupMomentReplyRow(raw: Record<string, unknown>): Grou
     moment_id: String(raw.moment_id ?? raw.group_moment_id ?? ''),
     author_id: String(raw.author_id ?? raw.user_id ?? raw.created_by ?? ''),
     body: String(raw.body ?? raw.content ?? raw.reply ?? raw.text ?? ''),
+    text_style: normalizeMomentTextStyle(raw.text_style),
     created_at: String(raw.created_at ?? ''),
   };
 }
@@ -2294,6 +2461,7 @@ export async function createGroupMoment(
     category: EventCategory;
     locationName: string;
     happenedOn: string;
+    textStyle?: MomentTextStyle | null;
   },
   files: File[] = []
 ): Promise<GroupMomentWithPhotos> {
@@ -2312,8 +2480,15 @@ export async function createGroupMoment(
     location_name: params.locationName.trim() || null,
     happened_on: params.happenedOn.trim() || null,
   };
+  const resolvedStyle = normalizeMomentTextStyle(params.textStyle) ?? DEFAULT_MOMENT_TEXT_STYLE;
+  const styledBasePayload = { ...basePayload, text_style: resolvedStyle };
 
   const authorCandidates: Record<string, unknown>[] = [
+    { ...styledBasePayload, author_id: userId },
+    { ...styledBasePayload, created_by: userId },
+    { ...styledBasePayload, owner_id: userId },
+    { ...styledBasePayload, user_id: userId },
+    styledBasePayload,
     { ...basePayload, author_id: userId },
     { ...basePayload, created_by: userId },
     { ...basePayload, owner_id: userId },
@@ -2401,21 +2576,38 @@ export async function updateGroupMoment(
     category: EventCategory;
     locationName: string;
     happenedOn: string;
+    textStyle?: MomentTextStyle | null;
   }
 ): Promise<GroupMomentRow> {
   const supabase = requireSupabase();
-  const { data, error } = await supabase
+  const baseUpdate = {
+    title: params.title.trim() || 'New moment',
+    story: params.story.trim(),
+    category: params.category,
+    location_name: params.locationName.trim() || null,
+    happened_on: params.happenedOn.trim() || null,
+  };
+  const styledUpdate = params.textStyle
+    ? { ...baseUpdate, text_style: normalizeMomentTextStyle(params.textStyle) ?? DEFAULT_MOMENT_TEXT_STYLE }
+    : baseUpdate;
+
+  let { data, error } = await supabase
     .from('group_moments')
-    .update({
-      title: params.title.trim() || 'New moment',
-      story: params.story.trim(),
-      category: params.category,
-      location_name: params.locationName.trim() || null,
-      happened_on: params.happenedOn.trim() || null,
-    })
+    .update(styledUpdate)
     .eq('id', momentId)
     .select('*')
     .single<Record<string, unknown>>();
+
+  if (error && isMissingColumnError(error) && params.textStyle) {
+    const retry = await supabase
+      .from('group_moments')
+      .update(baseUpdate)
+      .eq('id', momentId)
+      .select('*')
+      .single<Record<string, unknown>>();
+    data = retry.data;
+    error = retry.error;
+  }
 
   if (error || !data) throw new Error(formatCloudError(error, 'group'));
   return normalizeGroupMomentRow(data);
@@ -2432,6 +2624,7 @@ export async function repostGroupMoment(
     category?: EventCategory;
     locationName?: string;
     happenedOn?: string;
+    textStyle?: MomentTextStyle | null;
   }
 ): Promise<{ mode: 'bumped' | 'reposted'; moment: GroupMomentRow }> {
   const supabase = requireSupabase();
@@ -2440,10 +2633,12 @@ export async function repostGroupMoment(
   const nextCategory = overrides?.category ?? sourceMoment.category;
   const nextLocation = (overrides?.locationName ?? sourceMoment.location_name ?? '').trim() || null;
   const nextHappenedOn = (overrides?.happenedOn ?? sourceMoment.happened_on ?? '').trim() || null;
+  const nextStyle =
+    normalizeMomentTextStyle(overrides?.textStyle ?? sourceMoment.text_style) ?? DEFAULT_MOMENT_TEXT_STYLE;
   const nowIso = new Date().toISOString();
 
   // First attempt to bump the existing moment to the top (updating created_at alongside edits).
-  const bumpRes = await supabase
+  let bumpRes = await supabase
     .from('group_moments')
     .update({
       title: nextTitle,
@@ -2451,11 +2646,28 @@ export async function repostGroupMoment(
       category: nextCategory,
       location_name: nextLocation,
       happened_on: nextHappenedOn,
+      text_style: nextStyle,
       created_at: nowIso,
     })
     .eq('id', sourceMoment.id)
     .select('*')
     .single<Record<string, unknown>>();
+
+  if (bumpRes.error && isMissingColumnError(bumpRes.error)) {
+    bumpRes = await supabase
+      .from('group_moments')
+      .update({
+        title: nextTitle,
+        story: nextStory,
+        category: nextCategory,
+        location_name: nextLocation,
+        happened_on: nextHappenedOn,
+        created_at: nowIso,
+      })
+      .eq('id', sourceMoment.id)
+      .select('*')
+      .single<Record<string, unknown>>();
+  }
 
   if (!bumpRes.error && bumpRes.data) {
     const bumped = normalizeGroupMomentRow(bumpRes.data);
@@ -2475,7 +2687,13 @@ export async function repostGroupMoment(
     location_name: nextLocation,
     happened_on: nextHappenedOn,
   };
+  const styledBasePayload = { ...basePayload, text_style: nextStyle };
   const authorCandidates: Record<string, unknown>[] = [
+    { ...styledBasePayload, author_id: userId },
+    { ...styledBasePayload, created_by: userId },
+    { ...styledBasePayload, owner_id: userId },
+    { ...styledBasePayload, user_id: userId },
+    styledBasePayload,
     { ...basePayload, author_id: userId },
     { ...basePayload, created_by: userId },
     { ...basePayload, owner_id: userId },
@@ -2570,14 +2788,20 @@ export async function deleteGroupMoment(momentId: string, photos: GroupMomentPho
 export async function createGroupMomentReply(
   userId: string,
   momentId: string,
-  body: string
+  body: string,
+  textStyle?: MomentTextStyle | null
 ): Promise<GroupMomentReplyRow> {
   const trimmed = body.trim();
   if (!trimmed) {
     throw new Error('Write a reply before sending.');
   }
   const supabase = requireSupabase();
+  const resolvedStyle = normalizeMomentTextStyle(textStyle) ?? DEFAULT_MOMENT_TEXT_STYLE;
   const candidates: Record<string, unknown>[] = [
+    { moment_id: momentId, author_id: userId, body: trimmed, text_style: resolvedStyle },
+    { moment_id: momentId, user_id: userId, body: trimmed, text_style: resolvedStyle },
+    { moment_id: momentId, author_id: userId, content: trimmed, text_style: resolvedStyle },
+    { moment_id: momentId, body: trimmed, text_style: resolvedStyle },
     { moment_id: momentId, author_id: userId, body: trimmed },
     { moment_id: momentId, user_id: userId, body: trimmed },
     { moment_id: momentId, author_id: userId, content: trimmed },

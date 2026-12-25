@@ -154,8 +154,18 @@ export function PlansModal({
                 </div>
 
                 <div className="plan-price-line">
-                  <strong>₹{lim.yearly_price_inr}</strong>
+                  {lim.original_yearly_price_inr > lim.yearly_price_inr && (
+                    <del className="plan-price-original">
+                      ₹{lim.original_yearly_price_inr.toLocaleString('en-IN')}/yr
+                    </del>
+                  )}
+                  <strong>₹{lim.yearly_price_inr.toLocaleString('en-IN')}</strong>
                   <span>/ yr</span>
+                  {lim.original_yearly_price_inr > lim.yearly_price_inr && (
+                    <em className="plan-discount-pill">
+                      {Math.round((1 - lim.yearly_price_inr / lim.original_yearly_price_inr) * 100)}% OFF
+                    </em>
+                  )}
                 </div>
                 <p className="plan-tier-sub">{subtitle}</p>
 

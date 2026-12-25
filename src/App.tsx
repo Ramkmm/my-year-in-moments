@@ -15,6 +15,7 @@ import {
   Compass,
   Download,
   FilePlus2,
+  Gift,
   Heart,
   Layers3,
   LogIn,
@@ -55,6 +56,7 @@ import { ShareControls } from './components/ShareControls';
 import { ShareView } from './components/ShareView';
 import {
   bundleToStory,
+  captureReferralCodeFromUrl,
   clearSignedUrlCache,
   createCloudYearbook,
   deleteCloudYearbook,
@@ -347,6 +349,7 @@ function MainApp({
   const userGroupIdsRef = useRef<Set<string>>(new Set());
   const momentToGroupRef = useRef<Map<string, string>>(new Map());
   const [profileOpen, setProfileOpen] = useState<boolean>(false);
+  const [profileInitialSection, setProfileInitialSection] = useState<'profile' | 'referrals'>('profile');
   const [plansOpen, setPlansOpen] = useState<boolean>(false);
   const [demoTourOpen, setDemoTourOpen] = useState<boolean>(false);
   const [avatarSignedUrl, setAvatarSignedUrl] = useState<string>('');
@@ -367,6 +370,10 @@ function MainApp({
   const [saveNotice, setSaveNotice] = useState<string>('');
   const [storageWarning, setStorageWarning] = useState<string>('');
   const noticeTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    captureReferralCodeFromUrl();
+  }, []);
 
   useEffect(() => {
     localPhotoUrlsRef.current = localPhotoUrls;
@@ -1206,7 +1213,25 @@ function MainApp({
                 <Users size={13} /> Groups
                 {hasUnreadGroups && <span className="unread-green-dot" aria-label="New group activity" />}
               </button>
-              <button type="button" className="nav-auth-btn" onClick={() => setProfileOpen(true)}>
+              <button
+                type="button"
+                className="nav-refer-pill"
+                title="Share your referral link and earn 50% commission"
+                onClick={() => {
+                  setProfileInitialSection('referrals');
+                  setProfileOpen(true);
+                }}
+              >
+                <Gift size={12} /> Refer &amp; Earn 50%
+              </button>
+              <button
+                type="button"
+                className="nav-auth-btn"
+                onClick={() => {
+                  setProfileInitialSection('profile');
+                  setProfileOpen(true);
+                }}
+              >
                 {avatarSignedUrl ? (
                   <img src={avatarSignedUrl} alt="" className="nav-avatar-thumb" loading="lazy" />
                 ) : (
@@ -1246,7 +1271,26 @@ function MainApp({
                 <Users size={12} /> Groups
                 {hasUnreadGroups && <span className="unread-green-dot" aria-label="New group activity" />}
               </button>
-              <button type="button" className="mobile-edit-pill" onClick={() => setProfileOpen(true)} aria-label="Profile">
+              <button
+                type="button"
+                className="mobile-edit-pill nav-refer-mobile"
+                onClick={() => {
+                  setProfileInitialSection('referrals');
+                  setProfileOpen(true);
+                }}
+                aria-label="Refer and earn 50%"
+              >
+                <Gift size={12} /> 50%
+              </button>
+              <button
+                type="button"
+                className="mobile-edit-pill"
+                onClick={() => {
+                  setProfileInitialSection('profile');
+                  setProfileOpen(true);
+                }}
+                aria-label="Profile"
+              >
                 <UserIcon size={12} />
               </button>
               <button type="button" className="mobile-edit-pill" onClick={() => void handleSignOut()}>
@@ -2165,6 +2209,7 @@ function MainApp({
             profile={profile}
             planLimit={activePlanLimit}
             initialAvatarSignedUrl={avatarSignedUrl}
+            initialSection={profileInitialSection}
             onClose={() => setProfileOpen(false)}
             onSaved={(updated, updatedAvatarUrl) => {
               setProfile(updated);

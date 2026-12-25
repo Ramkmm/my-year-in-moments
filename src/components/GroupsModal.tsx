@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
 import {
   ArrowLeft,
@@ -93,9 +93,11 @@ import {
   type StickerBadge,
 } from '../lib/groupPrimeHelpers';
 import {
+  DEFAULT_MOMENT_TEXT_STYLE,
   GROUP_CATEGORIES,
   MAX_GROUP_ATTACHMENT_BYTES,
   REPORT_REASON_PRESETS,
+  TEXT_STYLE_COLOR_SWATCHES,
   attachmentBadgeLabel,
   categoryLabel,
   formatBytes,
@@ -116,6 +118,7 @@ import {
   type GroupOccasionToday,
   type GroupRealtimeEvent,
   type GroupWithRole,
+  type MomentTextStyle,
   type PlanLimitRow,
   type ProfileRow,
 } from '../types/journal';
@@ -187,6 +190,195 @@ function formatReplyTime(iso: string): string {
     hour: 'numeric',
     minute: '2-digit',
   });
+}
+
+function getMomentTextInlineStyle(
+  style: MomentTextStyle | null | undefined,
+  variant: 'title' | 'story' | 'reply'
+): CSSProperties {
+  const s = style ?? DEFAULT_MOMENT_TEXT_STYLE;
+  const fontFamily =
+    s.font === 'serif'
+      ? 'Georgia, Cambria, "Times New Roman", serif'
+      : s.font === 'mono'
+        ? 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+        : 'Manrope, system-ui, -apple-system, sans-serif';
+
+  const fontSize =
+    variant === 'title'
+      ? s.size === 'small'
+        ? '15px'
+        : s.size === 'large'
+          ? '20px'
+          : '17px'
+      : variant === 'reply'
+        ? s.size === 'small'
+          ? '12px'
+          : s.size === 'large'
+            ? '15.5px'
+            : '13.5px'
+        : s.size === 'small'
+          ? '12.5px'
+          : s.size === 'large'
+            ? '16.5px'
+            : '14px';
+
+  const fontWeight =
+    variant === 'title' ? (s.weight === 'bold' ? 800 : 700) : s.weight === 'bold' ? 700 : 400;
+
+  return {
+    fontFamily,
+    fontSize,
+    fontWeight,
+    color: s.color || DEFAULT_MOMENT_TEXT_STYLE.color,
+  };
+}
+
+function renderMessageTextWithLinks(
+  text: string,
+  isFlagged: boolean,
+  openMeetingByLink?: (gid: string, mid: string) => void
+) {
+  const tokenRe = /(https?:\/\/[^\s<>"']+|\/#group=[^\s&]+&meeting=[^\s]+)/g;
+  const parts = text.split(tokenRe);
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    if (!isFlagged) {
+      const hashIdx = part.indexOf('#group=');
+      if (hashIdx !== -1 && openMeetingByLink) {
+        const qs = new URLSearchParams(part.slice(hashIdx + 1));
+        const gid = qs.get('group') ?? '';
+        const mid = qs.get('meeting') ?? '';
+        if (gid && mid) {
+          return (
+            <button
+              key={idx}
+              type="button"
+              className="inline-call-link-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                void openMeetingByLink(gid, mid);
+              }}
+            >
+              Join Live Call
+            </button>
+          );
+        }
+      }
+
+      if (part.toLowerCase().startsWith('https://')) {
+        const cleanUrl = part.replace(/[.,!?;:)\]]+$/, '');
+        const trailing = part.slice(cleanUrl.length);
+        try {
+          const parsed = new URL(cleanUrl);
+          if (parsed.protocol === 'https:') {
+            return (
+              <span key={idx}>
+                <a
+                  href={cleanUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="group-safe-link"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {cleanUrl}
+                </a>
+                {trailing}
+              </span>
+            );
+          }
+        } catch {
+          // Invalid URL; fall through to plain text.
+        }
+      }
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
+function TextStyleToolbar({
+  value,
+  onChange,
+  compact = false,
+}: {
+  value: MomentTextStyle;
+  onChange: (next: MomentTextStyle) => void;
+  compact?: boolean;
+}) {
+  return (
+    <div
+      className={`text-style-toolbar ${compact ? 'is-compact' : ''}`}
+      role="group"
+      aria-label="Text formatting"
+    >
+      <div className="text-style-seg" title="Text weight">
+        {(['normal', 'bold'] as const).map((w) => (
+          <button
+            key={w}
+            type="button"
+            className={`text-style-btn ${value.weight === w ? 'active' : ''}`}
+            aria-pressed={value.weight === w}
+            onClick={() => onChange({ ...value, weight: w })}
+          >
+            {w === 'bold' ? <strong>B · Bold</strong> : 'Normal'}
+          </button>
+        ))}
+      </div>
+
+      <div className="text-style-seg" title="Text size">
+        {(['small', 'normal', 'large'] as const).map((sz) => (
+          <button
+            key={sz}
+            type="button"
+            className={`text-style-btn ${value.size === sz ? 'active' : ''}`}
+            aria-pressed={value.size === sz}
+            onClick={() => onChange({ ...value, size: sz })}
+          >
+            {sz === 'small' ? 'Small' : sz === 'large' ? 'Large' : 'Med'}
+          </button>
+        ))}
+      </div>
+
+      <div className="text-style-seg" title="Font family">
+        {(
+          [
+            { id: 'sans', label: 'Sans' },
+            { id: 'serif', label: 'Serif' },
+            { id: 'mono', label: 'Mono' },
+          ] as const
+        ).map((f) => (
+          <button
+            key={f.id}
+            type="button"
+            className={`text-style-btn ${value.font === f.id ? 'active' : ''}`}
+            aria-pressed={value.font === f.id}
+            onClick={() => onChange({ ...value, font: f.id })}
+          >
+            {f.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="text-style-swatches" role="radiogroup" aria-label="Text color">
+        {TEXT_STYLE_COLOR_SWATCHES.map((sw) => {
+          const selected = value.color.toLowerCase() === sw.color.toLowerCase();
+          return (
+            <button
+              key={sw.id}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              aria-label={`${sw.label} text color`}
+              title={sw.label}
+              className={`text-color-swatch ${selected ? 'active' : ''}`}
+              style={{ backgroundColor: sw.color }}
+              onClick={() => onChange({ ...value, color: sw.color })}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
 export function GroupsModal({
@@ -318,15 +510,19 @@ export function GroupsModal({
   const [momentCategory, setMomentCategory] = useState<EventCategory>('personal');
   const [momentDate, setMomentDate] = useState('');
   const [momentLocation, setMomentLocation] = useState('');
+  const [momentTextStyle, setMomentTextStyle] = useState<MomentTextStyle>({
+    ...DEFAULT_MOMENT_TEXT_STYLE,
+  });
   const [momentAttachments, setMomentAttachments] = useState<QueuedAttachment[]>([]);
   const attachmentsRef = useRef<QueuedAttachment[]>([]);
   const composerTitleRef = useRef<HTMLInputElement | null>(null);
   const composerStoryRef = useRef<HTMLTextAreaElement | null>(null);
-  const replyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const replyInputRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const [postingMoment, setPostingMoment] = useState(false);
 
   // Replies & Moment Edit/Repost state
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [replyTextStyles, setReplyTextStyles] = useState<Record<string, MomentTextStyle>>({});
   const [postingReplyId, setPostingReplyId] = useState<string>('');
   const [editingMomentId, setEditingMomentId] = useState<string>('');
   const [editMomentTitle, setEditMomentTitle] = useState<string>('');
@@ -334,6 +530,9 @@ export function GroupsModal({
   const [editMomentDate, setEditMomentDate] = useState<string>('');
   const [editMomentLocation, setEditMomentLocation] = useState<string>('');
   const [editMomentStory, setEditMomentStory] = useState<string>('');
+  const [editMomentTextStyle, setEditMomentTextStyle] = useState<MomentTextStyle>({
+    ...DEFAULT_MOMENT_TEXT_STYLE,
+  });
   const [editAttachments, setEditAttachments] = useState<QueuedAttachment[]>([]);
   const editAttachmentsRef = useRef<QueuedAttachment[]>([]);
   const [removingEditPhotoId, setRemovingEditPhotoId] = useState<string>('');
@@ -1193,6 +1392,7 @@ export function GroupsModal({
           category: momentCategory,
           locationName: momentLocation,
           happenedOn: momentDate,
+          textStyle: momentTextStyle,
         },
         momentAttachments.map((a) => a.file)
       );
@@ -1200,6 +1400,7 @@ export function GroupsModal({
       setMomentStory('');
       setMomentDate('');
       setMomentLocation('');
+      setMomentTextStyle({ ...DEFAULT_MOMENT_TEXT_STYLE });
       clearQueuedAttachments();
       onMarkGroupCelebrationsSeen(selectedGroup.id);
       setNotice(`Posted moment to ${selectedGroup.name}.`);
@@ -1248,6 +1449,7 @@ export function GroupsModal({
     setEditMomentDate(moment.happened_on ?? '');
     setEditMomentLocation(moment.location_name ?? '');
     setEditMomentStory(moment.story ?? '');
+    setEditMomentTextStyle(moment.text_style ?? { ...DEFAULT_MOMENT_TEXT_STYLE });
   };
 
   const cancelEditingMoment = () => {
@@ -1314,6 +1516,7 @@ export function GroupsModal({
         category: editMomentCategory,
         locationName: editMomentLocation,
         happenedOn: editMomentDate,
+        textStyle: editMomentTextStyle,
       });
       if (editAttachments.length > 0) {
         const nextSortStart =
@@ -1369,6 +1572,7 @@ export function GroupsModal({
               category: editMomentCategory,
               locationName: editMomentLocation,
               happenedOn: editMomentDate,
+              textStyle: editMomentTextStyle,
             }
           : undefined
       );
@@ -1411,7 +1615,12 @@ export function GroupsModal({
     setError('');
     setPostingReplyId(momentId);
     try {
-      await createGroupMomentReply(userId, momentId, text);
+      await createGroupMomentReply(
+        userId,
+        momentId,
+        text,
+        replyTextStyles[momentId] ?? DEFAULT_MOMENT_TEXT_STYLE
+      );
       setReplyDrafts((prev) => ({ ...prev, [momentId]: '' }));
       await loadDetails(selectedGroup.id, isSelectedExactOwner);
     } catch (err) {
@@ -2380,6 +2589,7 @@ export function GroupsModal({
                         placeholder="Moment title (e.g. Sunday dinner)"
                         value={momentTitle}
                         onChange={(e) => setMomentTitle(e.target.value)}
+                        style={getMomentTextInlineStyle(momentTextStyle, 'title')}
                       />
                       <select
                         aria-label="Moment category"
@@ -2409,11 +2619,13 @@ export function GroupsModal({
                     </div>
                     <textarea
                       ref={composerStoryRef}
-                      rows={2}
+                      rows={3}
                       placeholder="Write a shared memory for this group..."
                       value={momentStory}
                       onChange={(e) => setMomentStory(e.target.value)}
+                      style={getMomentTextInlineStyle(momentTextStyle, 'story')}
                     />
+                    <TextStyleToolbar value={momentTextStyle} onChange={setMomentTextStyle} />
                     <div className="group-prime-tools-row">
                       {canUseMemes ? (
                         <button
@@ -3006,6 +3218,11 @@ export function GroupsModal({
                                   placeholder="Update your story or celebration message..."
                                   value={editMomentStory}
                                   onChange={(e) => setEditMomentStory(e.target.value)}
+                                  style={getMomentTextInlineStyle(editMomentTextStyle, 'story')}
+                                />
+                                <TextStyleToolbar
+                                  value={editMomentTextStyle}
+                                  onChange={setEditMomentTextStyle}
                                 />
 
                                 <div className="group-edit-attachments-box">
@@ -3125,7 +3342,9 @@ export function GroupsModal({
                               className="group-moment-title-btn"
                               onClick={() => setLightboxState({ momentId: moment.id, attachmentIndex: 0 })}
                             >
-                              <h4>{moment.title}</h4>
+                              <h4 style={getMomentTextInlineStyle(moment.text_style, 'title')}>
+                                {moment.title}
+                              </h4>
                             </button>
 
                             <div className="group-moment-author">
@@ -3138,37 +3357,14 @@ export function GroupsModal({
                             {moment.story && (
                               <p
                                 className="group-moment-story"
+                                style={getMomentTextInlineStyle(moment.text_style, 'story')}
                                 onClick={() => setLightboxState({ momentId: moment.id, attachmentIndex: 0 })}
                               >
-                                {(() => {
-                                  const callRe = /(https?:\/\/[^\s]*?#group=[^\s&]+&meeting=[^\s]+|\/#group=[^\s&]+&meeting=[^\s]+)/g;
-                                  const parts = moment.story.split(callRe);
-                                  return parts.map((part, pIdx) => {
-                                    if (!part) return null;
-                                    const hashIdx = part.indexOf('#group=');
-                                    if (hashIdx !== -1 && !momentLinkScan.flagged) {
-                                      const qs = new URLSearchParams(part.slice(hashIdx + 1));
-                                      const gid = qs.get('group') ?? '';
-                                      const mid = qs.get('meeting') ?? '';
-                                      if (gid && mid) {
-                                        return (
-                                          <button
-                                            key={pIdx}
-                                            type="button"
-                                            className="inline-call-link-btn"
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              void openMeetingByLink(gid, mid);
-                                            }}
-                                          >
-                                            Join Live Call
-                                          </button>
-                                        );
-                                      }
-                                    }
-                                    return <span key={pIdx}>{part}</span>;
-                                  });
-                                })()}
+                                {renderMessageTextWithLinks(
+                                  moment.story,
+                                  momentLinkScan.flagged,
+                                  openMeetingByLink
+                                )}
                               </p>
                             )}
 
@@ -3350,7 +3546,14 @@ export function GroupsModal({
                                           }
                                           const parsedMeme = parseMemeReply(rep.body);
                                           if (!parsedMeme) {
-                                            return <p>{rep.body}</p>;
+                                            return (
+                                              <p
+                                                className="group-reply-body"
+                                                style={getMomentTextInlineStyle(rep.text_style, 'reply')}
+                                              >
+                                                {renderMessageTextWithLinks(rep.body, replyScan.flagged)}
+                                              </p>
+                                            );
                                           }
                                           const tpl = getMemeTemplateById(parsedMeme.templateId);
                                           return (
@@ -3420,112 +3623,134 @@ export function GroupsModal({
                                 className="group-reply-form"
                                 onSubmit={(e) => void handleSendReply(e, moment.id)}
                               >
-                                <input
+                                <textarea
                                   ref={(el) => {
                                     replyInputRefs.current[moment.id] = el;
                                   }}
-                                  type="text"
+                                  className="group-reply-textarea"
+                                  rows={2}
                                   placeholder="Write a reply..."
                                   value={replyDrafts[moment.id] ?? ''}
+                                  style={getMomentTextInlineStyle(
+                                    replyTextStyles[moment.id] ?? DEFAULT_MOMENT_TEXT_STYLE,
+                                    'reply'
+                                  )}
                                   onChange={(e) =>
                                     setReplyDrafts((prev) => ({ ...prev, [moment.id]: e.target.value }))
                                   }
-                                />
-                                <button
-                                  type="button"
-                                  className={`share-chip ${
-                                    replyToolState?.momentId === moment.id && replyToolState.tab === 'emoji'
-                                      ? 'active'
-                                      : ''
-                                  }`}
-                                  title="Insert Emoji"
-                                  onClick={() =>
-                                    setReplyToolState((prev) =>
-                                      prev?.momentId === moment.id && prev.tab === 'emoji'
-                                        ? null
-                                        : { momentId: moment.id, tab: 'emoji' }
-                                    )
-                                  }
-                                >
-                                  🎉
-                                </button>
-                                <button
-                                  type="button"
-                                  className={`share-chip ${
-                                    replyToolState?.momentId === moment.id && replyToolState.tab === 'sticker'
-                                      ? 'active'
-                                      : ''
-                                  }`}
-                                  title="Send Sticker Badge"
-                                  onClick={() =>
-                                    setReplyToolState((prev) =>
-                                      prev?.momentId === moment.id && prev.tab === 'sticker'
-                                        ? null
-                                        : { momentId: moment.id, tab: 'sticker' }
-                                    )
-                                  }
-                                >
-                                  <Sparkles size={11} /> Sticker
-                                </button>
-                                {canUseMemes ? (
-                                  <button
-                                    type="button"
-                                    className={`share-chip ${
-                                      replyToolState?.momentId === moment.id && replyToolState.tab === 'meme'
-                                        ? 'active'
-                                        : ''
-                                    }`}
-                                    title="Send a Meme or Celebration Card"
-                                    onClick={() =>
-                                      setReplyToolState((prev) =>
-                                        prev?.momentId === moment.id && prev.tab === 'meme'
-                                          ? null
-                                          : { momentId: moment.id, tab: 'meme' }
-                                      )
+                                  onKeyDown={(e) => {
+                                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                      e.preventDefault();
+                                      e.currentTarget.form?.requestSubmit();
                                     }
-                                  >
-                                    <Smile size={11} /> Meme
-                                  </button>
-                                ) : (
+                                  }}
+                                />
+                                <TextStyleToolbar
+                                  compact
+                                  value={replyTextStyles[moment.id] ?? DEFAULT_MOMENT_TEXT_STYLE}
+                                  onChange={(nextStyle) =>
+                                    setReplyTextStyles((prev) => ({ ...prev, [moment.id]: nextStyle }))
+                                  }
+                                />
+                                <div className="group-reply-toolbar">
+                                  <div className="group-reply-tools">
+                                    <button
+                                      type="button"
+                                      className={`share-chip ${
+                                        replyToolState?.momentId === moment.id && replyToolState.tab === 'emoji'
+                                          ? 'active'
+                                          : ''
+                                      }`}
+                                      title="Insert Emoji"
+                                      onClick={() =>
+                                        setReplyToolState((prev) =>
+                                          prev?.momentId === moment.id && prev.tab === 'emoji'
+                                            ? null
+                                            : { momentId: moment.id, tab: 'emoji' }
+                                        )
+                                      }
+                                    >
+                                      🎉
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`share-chip ${
+                                        replyToolState?.momentId === moment.id && replyToolState.tab === 'sticker'
+                                          ? 'active'
+                                          : ''
+                                      }`}
+                                      title="Send Sticker Badge"
+                                      onClick={() =>
+                                        setReplyToolState((prev) =>
+                                          prev?.momentId === moment.id && prev.tab === 'sticker'
+                                            ? null
+                                            : { momentId: moment.id, tab: 'sticker' }
+                                        )
+                                      }
+                                    >
+                                      <Sparkles size={11} /> Sticker
+                                    </button>
+                                    {canUseMemes ? (
+                                      <button
+                                        type="button"
+                                        className={`share-chip ${
+                                          replyToolState?.momentId === moment.id && replyToolState.tab === 'meme'
+                                            ? 'active'
+                                            : ''
+                                        }`}
+                                        title="Send a Meme or Celebration Card"
+                                        onClick={() =>
+                                          setReplyToolState((prev) =>
+                                            prev?.momentId === moment.id && prev.tab === 'meme'
+                                              ? null
+                                              : { momentId: moment.id, tab: 'meme' }
+                                          )
+                                        }
+                                      >
+                                        <Smile size={11} /> Meme
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        className="prime-lock-badge prime-lock-sm"
+                                        onClick={() => onOpenPlans?.()}
+                                        title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) to send Meme Cards`}
+                                      >
+                                        <Crown size={10} /> PRIME
+                                      </button>
+                                    )}
+                                    {canUseAi ? (
+                                      <button
+                                        type="button"
+                                        className={`share-chip ${
+                                          replyToolState?.momentId === moment.id && replyToolState.tab === 'ai'
+                                            ? 'active'
+                                            : ''
+                                        }`}
+                                        title="AI Reply Suggestions"
+                                        onClick={() => openReplyAiSuggestions(moment.id, moment.title, moment.story)}
+                                      >
+                                        <Wand2 size={11} /> AI
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        className="prime-lock-badge prime-lock-sm"
+                                        onClick={() => onOpenPlans?.()}
+                                        title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) for AI Reply Suggestions`}
+                                      >
+                                        <Wand2 size={10} /> PRIME
+                                      </button>
+                                    )}
+                                  </div>
                                   <button
-                                    type="button"
-                                    className="prime-lock-badge prime-lock-sm"
-                                    onClick={() => onOpenPlans?.()}
-                                    title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) to send Meme Cards`}
+                                    type="submit"
+                                    className="button button-dark group-reply-submit"
+                                    disabled={postingReplyId === moment.id || !(replyDrafts[moment.id] ?? '').trim()}
                                   >
-                                    <Crown size={10} /> PRIME
+                                    <Send size={11} /> {postingReplyId === moment.id ? '...' : 'Reply'}
                                   </button>
-                                )}
-                                {canUseAi ? (
-                                  <button
-                                    type="button"
-                                    className={`share-chip ${
-                                      replyToolState?.momentId === moment.id && replyToolState.tab === 'ai'
-                                        ? 'active'
-                                        : ''
-                                    }`}
-                                    title="AI Reply Suggestions"
-                                    onClick={() => openReplyAiSuggestions(moment.id, moment.title, moment.story)}
-                                  >
-                                    <Wand2 size={11} /> AI
-                                  </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="prime-lock-badge prime-lock-sm"
-                                    onClick={() => onOpenPlans?.()}
-                                    title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) for AI Reply Suggestions`}
-                                  >
-                                    <Wand2 size={10} /> PRIME
-                                  </button>
-                                )}
-                                <button
-                                  type="submit"
-                                  className="share-chip"
-                                  disabled={postingReplyId === moment.id || !(replyDrafts[moment.id] ?? '').trim()}
-                                >
-                                  <Send size={11} /> {postingReplyId === moment.id ? '...' : 'Reply'}
-                                </button>
+                                </div>
                               </form>
 
                               {replyToolState?.momentId === moment.id && replyToolState.tab === 'emoji' && (
@@ -3949,11 +4174,26 @@ export function GroupsModal({
                 {lightboxItem.moment.happened_on ? ` · ${lightboxItem.moment.happened_on}` : ''}
                 {lightboxItem.moment.location_name ? ` · ${lightboxItem.moment.location_name}` : ''}
               </div>
-              <h3>{lightboxItem.moment.title}</h3>
+              <h3 style={getMomentTextInlineStyle(lightboxItem.moment.text_style, 'title')}>
+                {lightboxItem.moment.title}
+              </h3>
               <div className="group-moment-author">
                 <span>Shared by {resolveAuthor(lightboxItem.moment.author_id).label}</span>
               </div>
-              {lightboxItem.moment.story && <p className="group-lightbox-story">{lightboxItem.moment.story}</p>}
+              {lightboxItem.moment.story && (
+                <p
+                  className="group-lightbox-story"
+                  style={getMomentTextInlineStyle(lightboxItem.moment.text_style, 'story')}
+                >
+                  {renderMessageTextWithLinks(
+                    lightboxItem.moment.story,
+                    inspectSuspiciousLinks(
+                      `${lightboxItem.moment.title}\n${lightboxItem.moment.story}`
+                    ).flagged,
+                    openMeetingByLink
+                  )}
+                </p>
+              )}
               {(() => {
                 const scan = inspectSuspiciousLinks(`${lightboxItem.moment.title}\n${lightboxItem.moment.story}`);
                 if (!scan.flagged) return null;

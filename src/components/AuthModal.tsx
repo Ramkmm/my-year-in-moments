@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
-import { Lock, Mail, Sparkles, User, X } from 'lucide-react';
+import { Gift, Lock, Mail, Sparkles, User, X } from 'lucide-react';
+import { clearStoredReferralCode, getStoredReferralCode } from '../lib/cloudStore';
 import { requireSupabase } from '../lib/supabase';
 import { BrandLogo } from './BrandLogo';
 
@@ -20,6 +21,7 @@ export function AuthModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
+  const storedReferralCode = getStoredReferralCode();
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -34,16 +36,21 @@ export function AuthModal({
     try {
       const supabase = requireSupabase();
       if (mode === 'signup') {
+        const resolvedName = displayName.trim() || email.trim().split('@')[0];
+        const refCode = getStoredReferralCode();
         const { data, error: signUpErr } = await supabase.auth.signUp({
           email: email.trim(),
           password,
           options: {
             data: {
-              display_name: displayName.trim() || email.trim().split('@')[0],
+              display_name: resolvedName,
+              full_name: resolvedName,
+              ...(refCode ? { referred_by_code: refCode } : {}),
             },
           },
         });
         if (signUpErr) throw signUpErr;
+        clearStoredReferralCode();
         if (data.session) {
           onSuccess('Account created and signed in.');
         } else {
@@ -178,6 +185,15 @@ export function AuthModal({
             <p className="editor-info" role="status">
               {info}
             </p>
+          )}
+
+          {mode === 'signup' && storedReferralCode && (
+            <div className="auth-referral-pill" role="status">
+              <Gift size={13} />
+              <span>
+                Referral code applied: <strong>{storedReferralCode}</strong>
+              </span>
+            </div>
           )}
 
           <button type="submit" className="button button-dark modal-submit" disabled={loading}>

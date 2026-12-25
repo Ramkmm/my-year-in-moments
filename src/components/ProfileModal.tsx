@@ -1,24 +1,54 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
-import { Bell, Calendar, Check, Lock, Plus, Trash2, Upload, User, X } from 'lucide-react';
 import {
+  Bell,
+  Calendar,
+  Check,
+  Copy,
+  Gift,
+  Lock,
+  Plus,
+  Share2,
+  Trash2,
+  Upload,
+  User,
+  X,
+} from 'lucide-react';
+import {
+  fetchAffiliateSummary,
   formatCloudError,
   removeProfileAvatarObject,
   updateUserProfile,
   uploadProfileAvatar,
 } from '../lib/cloudStore';
-import { formatBytes, type OtherOccasion, type PlanLimitRow, type ProfileRow } from '../types/journal';
+import {
+  formatBytes,
+  type AffiliateSummary,
+  type OtherOccasion,
+  type PlanLimitRow,
+  type ProfileRow,
+} from '../types/journal';
+
+function formatInrAmount(amount: number): string {
+  const hasFraction = Math.abs(amount % 1) > 0.001;
+  return `₹${amount.toLocaleString('en-IN', {
+    minimumFractionDigits: hasFraction ? 2 : 0,
+    maximumFractionDigits: 2,
+  })}`;
+}
 
 export function ProfileModal({
   profile,
   planLimit,
   initialAvatarSignedUrl,
+  initialSection = 'profile',
   onClose,
   onSaved,
 }: {
   profile: ProfileRow;
   planLimit: PlanLimitRow;
   initialAvatarSignedUrl: string;
+  initialSection?: 'profile' | 'referrals';
   onClose: () => void;
   onSaved: (updatedProfile: ProfileRow, updatedAvatarSignedUrl: string) => void;
 }) {
@@ -36,8 +66,65 @@ export function ProfileModal({
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [affiliateSummary, setAffiliateSummary] = useState<AffiliateSummary | null>(null);
+  const [affiliateLoading, setAffiliateLoading] = useState(true);
+  const [copiedReferral, setCopiedReferral] = useState(false);
+  const referralSectionRef = useRef<HTMLElement | null>(null);
 
   const isProOrPrime = profile.plan === 'pro' || profile.plan === 'prime';
+  const affiliateCode = profile.affiliate_code?.trim() || '';
+  const referralUrl =
+    affiliateCode && typeof window !== 'undefined'
+      ? `${window.location.origin}/?ref=${encodeURIComponent(affiliateCode)}`
+      : '';
+
+  useEffect(() => {
+    let cancelled = false;
+    setAffiliateLoading(true);
+    fetchAffiliateSummary(profile.id)
+      .then((summary) => {
+        if (!cancelled) setAffiliateSummary(summary);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAffiliateSummary({
+            totalInvitedSignups: 0,
+            convertedUpgrades: 0,
+            proConversions: 0,
+            primeConversions: 0,
+            totalCommissionInr: 0,
+            referrals: [],
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setAffiliateLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [profile.id]);
+
+  useEffect(() => {
+    if (initialSection === 'referrals' && referralSectionRef.current) {
+      const timer = window.setTimeout(() => {
+        referralSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 120);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [initialSection]);
+
+  const copyReferralLink = async () => {
+    if (!referralUrl) return;
+    try {
+      await navigator.clipboard.writeText(referralUrl);
+      setCopiedReferral(true);
+      window.setTimeout(() => setCopiedReferral(false), 1800);
+    } catch {
+      /* clipboard blocked */
+    }
+  };
 
   const handleAvatarUpload = async (file: File) => {
     const validType =
@@ -288,6 +375,129 @@ export function ProfileModal({
             <Check size={14} /> {saving ? 'Saving profile...' : 'Save profile'}
           </button>
         </form>
+
+        <section
+          ref={referralSectionRef}
+          className="affiliate-panel"
+          aria-label="Refer and earn 50% affiliate program"
+        >
+          <div className="affiliate-head">
+            <div>
+              <div className="eyebrow">
+                <Gift size={12} /> REFER &amp; EARN 50% COMMISSION
+              </div>
+              <h3>Invite friends &amp; earn 50% on every Pro or Prime upgrade</h3>
+            </div>
+            <span className="affiliate-rate-pill">50% LIFETIME CUT</span>
+          </div>
+
+          <p className="affiliate-subcopy">
+            Share your personal referral link. Earn <strong>₹182.50</strong> per Pro upgrade (₹365/yr) and{' '}
+            <strong>₹374.50</strong> per Prime upgrade (₹749/yr).
+          </p>
+
+          {referralUrl ? (
+            <div className="affiliate-share-box">
+              <div className="affiliate-link-row">
+                <input
+                  type="text"
+                  readOnly
+                  value={referralUrl}
+                  aria-label="Your personal referral link"
+                  onClick={(e) => e.currentTarget.select()}
+                />
+                <button type="button" className="share-chip" onClick={() => void copyReferralLink()}>
+                  {copiedReferral ? <Check size={12} /> : <Copy size={12} />}{' '}
+                  {copiedReferral ? 'Copied' : 'Copy Link'}
+                </button>
+              </div>
+              <div className="share-links-row">
+                <a
+                  className="share-chip"
+                  href={`https://wa.me/?text=${encodeURIComponent(
+                    `Preserve your year of moments & private family/alumni circles on Moments365days! Join via my invite link: ${referralUrl}`
+                  )}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <Share2 size={12} /> WhatsApp
+                </a>
+                <a
+                  className="share-chip"
+                  href={`https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(
+                    referralUrl
+                  )}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  LinkedIn
+                </a>
+                <a
+                  className="share-chip"
+                  href={`https://twitter.com/intent/tweet?text=${encodeURIComponent(
+                    'Join me on Moments365days to save & share your favorite 365 days safely:'
+                  )}&url=${encodeURIComponent(referralUrl)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  X
+                </a>
+                <a
+                  className="share-chip"
+                  href={`https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(referralUrl)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Facebook
+                </a>
+              </div>
+            </div>
+          ) : (
+            <p className="groups-muted">
+              Your unique affiliate code is being prepared for this account. Save or reload once ready.
+            </p>
+          )}
+
+          <div className="affiliate-stats-grid">
+            <div className="affiliate-stat-card">
+              <span>Invited Signups</span>
+              <strong>{affiliateLoading ? '…' : affiliateSummary?.totalInvitedSignups ?? 0}</strong>
+            </div>
+            <div className="affiliate-stat-card">
+              <span>Converted Pro / Prime</span>
+              <strong>{affiliateLoading ? '…' : affiliateSummary?.convertedUpgrades ?? 0}</strong>
+              {!affiliateLoading && affiliateSummary && affiliateSummary.convertedUpgrades > 0 && (
+                <small>
+                  Pro: {affiliateSummary.proConversions} · Prime: {affiliateSummary.primeConversions}
+                </small>
+              )}
+            </div>
+            <div className="affiliate-stat-card is-highlight">
+              <span>50% Commission Earned</span>
+              <strong>
+                {affiliateLoading ? '…' : formatInrAmount(affiliateSummary?.totalCommissionInr ?? 0)}
+              </strong>
+            </div>
+          </div>
+
+          {!affiliateLoading && affiliateSummary && affiliateSummary.referrals.length > 0 && (
+            <div className="affiliate-referrals-list">
+              {affiliateSummary.referrals.slice(0, 6).map((ref) => (
+                <div className="affiliate-referral-row" key={ref.id}>
+                  <div>
+                    <strong>{ref.referred_email || `Member ${ref.referred_user_id.slice(0, 8)}`}</strong>
+                    <span>
+                      {ref.plan_purchased ? `${ref.plan_purchased.toUpperCase()} upgrade` : 'Signed up'}
+                    </span>
+                  </div>
+                  <span className="affiliate-comm-pill">
+                    {ref.commission_inr > 0 ? `+${formatInrAmount(ref.commission_inr)}` : 'Free tier'}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       </motion.div>
     </motion.div>
   );
