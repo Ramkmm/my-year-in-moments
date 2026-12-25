@@ -332,6 +332,29 @@ type ImageKitAuthResponse = {
   uploadUrl: string;
 };
 
+async function readStorageApiResponse<T>(
+  res: Response,
+  fallbackLabel: string
+): Promise<{ data: T | null; errorMessage: string }> {
+  const rawText = await res.text().catch(() => '');
+  let parsed: (T & { error?: string; message?: string }) | null = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText) as T & { error?: string; message?: string };
+    } catch {
+      parsed = null;
+    }
+  }
+  if (res.ok) {
+    return { data: parsed, errorMessage: '' };
+  }
+  const detail = parsed?.error || parsed?.message || rawText.trim().slice(0, 300);
+  return {
+    data: parsed,
+    errorMessage: detail ? `${fallbackLabel} (${res.status}): ${detail}` : `${fallbackLabel} (${res.status}).`,
+  };
+}
+
 async function uploadStorageObject(params: {
   file: Blob;
   originalName?: string;
@@ -364,13 +387,15 @@ async function uploadStorageObject(params: {
     });
 
     if (authRes.status !== 503) {
-      const authJson = (await authRes.json().catch(() => ({}))) as Partial<ImageKitAuthResponse> & {
-        error?: string;
-      };
+      const { data: authJson, errorMessage } =
+        await readStorageApiResponse<Partial<ImageKitAuthResponse>>(
+          authRes,
+          'Upload authorization failed'
+        );
       if (!authRes.ok) {
-        throw new Error(authJson.error || `Upload authorization failed (${authRes.status}).`);
+        throw new Error(errorMessage);
       }
-      if (!authJson.uploadUrl || !authJson.signature || !authJson.token || !authJson.publicKey) {
+      if (!authJson?.uploadUrl || !authJson.signature || !authJson.token || !authJson.publicKey) {
         throw new Error('Invalid ImageKit authorization payload.');
       }
 
@@ -390,15 +415,14 @@ async function uploadStorageObject(params: {
         body: form,
       });
 
-      const ikData = (await ikRes.json().catch(() => ({}))) as {
+      const { data: ikData, errorMessage: ikError } = await readStorageApiResponse<{
         fileId?: string;
         filePath?: string;
         size?: number;
-        message?: string;
-      };
+      }>(ikRes, 'ImageKit upload failed');
 
-      if (!ikRes.ok || !ikData.fileId || !ikData.filePath) {
-        throw new Error(ikData.message || `ImageKit upload failed (${ikRes.status}).`);
+      if (!ikRes.ok || !ikData?.fileId || !ikData.filePath) {
+        throw new Error(ikError || `ImageKit upload failed (${ikRes.status}).`);
       }
 
       return {
@@ -455,8 +479,11 @@ async function deleteStorageObjectPaths(paths: string[]): Promise<void> {
       body: JSON.stringify({ paths: ikPaths }),
     });
     if (!res.ok && res.status !== 503) {
-      const json = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(json.error || `Failed to delete media (${res.status}).`);
+      const { errorMessage } = await readStorageApiResponse<Record<string, unknown>>(
+        res,
+        'Failed to delete media'
+      );
+      throw new Error(errorMessage);
     }
   }
 
