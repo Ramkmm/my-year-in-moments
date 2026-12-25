@@ -154,7 +154,7 @@ export function ProfileModal({
           <div className="profile-avatar-row">
             <div className="profile-avatar-circle">
               {avatarPreviewUrl ? (
-                <img src={avatarPreviewUrl} alt={displayName || profile.email} />
+                <img src={avatarPreviewUrl} alt={displayName || profile.email} loading="lazy" />
               ) : (
                 <User size={24} strokeWidth={1.6} />
               )}

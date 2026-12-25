@@ -114,6 +114,7 @@ import {
   type GroupMomentRow,
   type GroupMomentWithPhotos,
   type GroupOccasionToday,
+  type GroupRealtimeEvent,
   type GroupWithRole,
   type PlanLimitRow,
   type ProfileRow,
@@ -222,7 +223,7 @@ export function GroupsModal({
   unreadGroupIds: Record<string, boolean>;
   occasionsToday: GroupOccasionToday[];
   seenCelebrationKeys: Record<string, boolean>;
-  lastGroupActivity: { groupId: string; ts: number } | null;
+  lastGroupActivity: GroupRealtimeEvent | null;
   onActiveGroupChange: (groupId: string) => void;
   onMomentsLoaded: (groupId: string, momentIds: string[]) => void;
   onRefreshOccasions?: () => void;
@@ -661,13 +662,61 @@ export function GroupsModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [bannerLightboxOpen]);
 
-  // Refresh the currently open group's feed in place when Realtime delivers activity from another user.
+  // Incrementally merge Realtime INSERT/change events into state without re-fetching or re-signing historical items.
   useEffect(() => {
-    if (!lastGroupActivity) return;
-    if (lastGroupActivity.groupId === selectedGroupId) {
-      void loadDetails(selectedGroupId, isSelectedExactOwner, true);
+    if (!lastGroupActivity || lastGroupActivity.groupId !== selectedGroupId) return;
+
+    if (lastGroupActivity.kind === 'moment_insert') {
+      const incoming = lastGroupActivity.moment;
+      onMomentsLoaded(selectedGroupId, [incoming.id]);
+      setGroupMoments((prev) => {
+        if (prev.some((item) => item.moment.id === incoming.id)) return prev;
+        return [{ moment: incoming, photos: [], replies: [] }, ...prev];
+      });
+      return;
     }
-  }, [lastGroupActivity]);
+
+    if (lastGroupActivity.kind === 'moment_photo_insert') {
+      const incomingPhoto = lastGroupActivity.photo;
+      void signStoragePaths([incomingPhoto.storage_path])
+        .then((signed) => {
+          setMomentPhotoUrls((prev) => ({ ...prev, ...signed }));
+        })
+        .catch(() => {});
+      setGroupMoments((prev) =>
+        prev.map((item) => {
+          if (item.moment.id !== incomingPhoto.moment_id) return item;
+          if (item.photos.some((p) => p.id === incomingPhoto.id)) return item;
+          const nextPhotos = [...item.photos, incomingPhoto].sort(
+            (a, b) => a.sort_order - b.sort_order
+          );
+          return { ...item, photos: nextPhotos };
+        })
+      );
+      return;
+    }
+
+    if (lastGroupActivity.kind === 'reply_insert') {
+      const incomingReply = lastGroupActivity.reply;
+      setGroupMoments((prev) =>
+        prev.map((item) => {
+          if (item.moment.id !== incomingReply.moment_id) return item;
+          if (item.replies.some((r) => r.id === incomingReply.id)) return item;
+          return { ...item, replies: [...item.replies, incomingReply] };
+        })
+      );
+      return;
+    }
+
+    if (lastGroupActivity.kind === 'meeting_change') {
+      const { eventType, meeting } = lastGroupActivity;
+      if (eventType === 'DELETE' || !isGroupMeetingLive(meeting)) {
+        setActiveMeetings((prev) => prev.filter((m) => m.id !== meeting.id));
+      } else {
+        setActiveMeetings((prev) => [meeting, ...prev.filter((m) => m.id !== meeting.id)]);
+      }
+    }
+  }, [lastGroupActivity, selectedGroupId]);
 
   // Lightbox keyboard handling (Escape, ArrowLeft, ArrowRight)
   const lightboxItem = useMemo(
@@ -1778,7 +1827,7 @@ export function GroupsModal({
                           <div className="group-list-row">
                             <div className="group-list-avatar">
                               {g.avatar_path && avatarSignedUrls[g.avatar_path] ? (
-                                <img src={avatarSignedUrls[g.avatar_path]} alt="" />
+                                <img src={avatarSignedUrls[g.avatar_path]} alt="" loading="lazy" />
                               ) : (
                                 <Users size={14} />
                               )}
@@ -1837,7 +1886,7 @@ export function GroupsModal({
                           <div className="group-list-row">
                             <div className="group-list-avatar">
                               {g.avatar_path && avatarSignedUrls[g.avatar_path] ? (
-                                <img src={avatarSignedUrls[g.avatar_path]} alt="" />
+                                <img src={avatarSignedUrls[g.avatar_path]} alt="" loading="lazy" />
                               ) : (
                                 <Users size={14} />
                               )}
@@ -1932,6 +1981,7 @@ export function GroupsModal({
                           src={selectedGroupBannerUrl}
                           alt={`${selectedGroup.name} cover banner`}
                           className="group-banner-img"
+                          loading="lazy"
                           draggable={false}
                           style={{ objectPosition: `center ${bannerPosPct}%` }}
                         />
@@ -2022,7 +2072,7 @@ export function GroupsModal({
                     <div className="group-profile-header">
                       <div className="group-avatar-circle">
                         {selectedGroupAvatarUrl ? (
-                          <img src={selectedGroupAvatarUrl} alt={selectedGroup.name} />
+                          <img src={selectedGroupAvatarUrl} alt={selectedGroup.name} loading="lazy" />
                         ) : (
                           <Users size={22} strokeWidth={1.6} />
                         )}
@@ -2585,7 +2635,7 @@ export function GroupsModal({
                       <div className="group-queued-grid">
                         {momentAttachments.map((att) => (
                           <div className="group-queued-item" key={att.id}>
-                            {att.kind === 'image' && <img src={att.previewUrl} alt={att.file.name} />}
+                            {att.kind === 'image' && <img src={att.previewUrl} alt={att.file.name} loading="lazy" />}
                             {att.kind === 'video' && (
                               <div className="group-queued-badge">
                                 <Film size={18} />
@@ -2654,7 +2704,7 @@ export function GroupsModal({
                         return (
                           <div className="group-member-chip" key={m.user_id}>
                             <div className="group-member-avatar">
-                              {avatarSrc ? <img src={avatarSrc} alt="" /> : <UserIcon size={13} />}
+                              {avatarSrc ? <img src={avatarSrc} alt="" loading="lazy" /> : <UserIcon size={13} />}
                             </div>
                             <div className="group-member-info">
                               <strong>{nameLabel}</strong>
@@ -2986,7 +3036,7 @@ export function GroupsModal({
                                           <div className="group-edit-file-row" key={att.id}>
                                             <div className="group-edit-file-preview">
                                               {kind === 'image' && url ? (
-                                                <img src={url} alt={name} />
+                                                <img src={url} alt={name} loading="lazy" />
                                               ) : (
                                                 <span className="group-edit-file-badge">
                                                   {attachmentBadgeLabel(kind)}
@@ -3017,7 +3067,7 @@ export function GroupsModal({
                                       {editAttachments.map((att) => (
                                         <div className="group-queued-item" key={att.id}>
                                           {att.kind === 'image' ? (
-                                            <img src={att.previewUrl} alt={att.file.name} />
+                                            <img src={att.previewUrl} alt={att.file.name} loading="lazy" />
                                           ) : (
                                             <div className="group-queued-badge">
                                               {att.kind === 'video' ? <Film size={18} /> : <FileText size={18} />}
@@ -3080,7 +3130,7 @@ export function GroupsModal({
 
                             <div className="group-moment-author">
                               <span className="group-author-avatar">
-                                {authorAvatarSrc ? <img src={authorAvatarSrc} alt="" /> : <UserIcon size={10} />}
+                                {authorAvatarSrc ? <img src={authorAvatarSrc} alt="" loading="lazy" /> : <UserIcon size={10} />}
                               </span>
                               <span>Shared by {authorLabel}</span>
                             </div>
@@ -3150,7 +3200,13 @@ export function GroupsModal({
                                   if (kind === 'video') {
                                     return (
                                       <div className="group-attachment-tile group-attachment-video-wrap" key={att.id}>
-                                        <video src={url} controls playsInline className="group-attachment-video" />
+                                        <video
+                                          src={url}
+                                          controls
+                                          playsInline
+                                          preload="none"
+                                          className="group-attachment-video"
+                                        />
                                         <button
                                           type="button"
                                           className="group-attachment-expand"
@@ -3806,7 +3862,14 @@ export function GroupsModal({
               return (
                 <div className="group-lightbox-media">
                   {kind === 'video' ? (
-                    <video key={url} src={url} controls playsInline className="group-lightbox-video" />
+                    <video
+                      key={url}
+                      src={url}
+                      controls
+                      playsInline
+                      preload="none"
+                      className="group-lightbox-video"
+                    />
                   ) : kind === 'pdf' ? (
                     <div className="group-lightbox-pdf-wrap">
                       <iframe src={url} title={att.caption || lightboxItem.moment.title} />
@@ -3839,7 +3902,12 @@ export function GroupsModal({
                       </a>
                     </div>
                   ) : (
-                    <img key={url} src={url} alt={att.caption || lightboxItem.moment.title} />
+                    <img
+                      key={url}
+                      src={url}
+                      alt={att.caption || lightboxItem.moment.title}
+                      loading="lazy"
+                    />
                   )}
 
                   {total > 1 && (
@@ -3937,6 +4005,7 @@ export function GroupsModal({
                 src={selectedGroupBannerUrl}
                 alt={`${selectedGroup.name} full cover banner`}
                 className="group-banner-lightbox-img"
+                loading="lazy"
               />
             </div>
             <div className="group-lightbox-details">

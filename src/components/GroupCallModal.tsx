@@ -248,7 +248,7 @@ function StreamMediaTile({
         <div className="webrtc-tile-avatar-stage">
           <div className="webrtc-tile-avatar-ring">
             {avatarUrl ? (
-              <img src={avatarUrl} alt={displayName} />
+              <img src={avatarUrl} alt={displayName} loading="lazy" />
             ) : (
               <span>{getInitials(displayName)}</span>
             )}
@@ -1838,7 +1838,7 @@ export function GroupCallModal({
                         {kind === 'image' && msg.signedUrl ? (
                           <div className="webrtc-chat-media">
                             <a href={msg.signedUrl} target="_blank" rel="noopener noreferrer">
-                              <img src={msg.signedUrl} alt={msg.fileName} />
+                              <img src={msg.signedUrl} alt={msg.fileName} loading="lazy" />
                             </a>
                             <div className="webrtc-chat-file-row">
                               <span>
@@ -1857,7 +1857,7 @@ export function GroupCallModal({
                           </div>
                         ) : kind === 'video' && msg.signedUrl ? (
                           <div className="webrtc-chat-media">
-                            <video src={msg.signedUrl} controls playsInline />
+                            <video src={msg.signedUrl} controls playsInline preload="none" />
                             <div className="webrtc-chat-file-row">
                               <span>
                                 {msg.fileName} · {formatBytes(msg.sizeBytes)}

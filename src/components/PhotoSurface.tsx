@@ -62,5 +62,5 @@ export function EditorThumb({ src, alt }: { src: string; alt: string }) {
       </div>
     );
   }
-  return <img src={src} alt={alt} onError={() => setBroken(true)} />;
+  return <img src={src} alt={alt} loading="lazy" decoding="async" onError={() => setBroken(true)} />;
 }

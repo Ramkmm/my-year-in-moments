@@ -141,6 +141,7 @@ export function ChapterLightbox({
                 <img
                   src={currentAtt.url}
                   alt={currentAtt.name || chapter.title || `Chapter ${pad2(chapter.chapterNumber)}`}
+                  loading="lazy"
                   className="chapter-lightbox-img"
                 />
               )}
@@ -150,7 +151,7 @@ export function ChapterLightbox({
                   controls
                   autoPlay
                   playsInline
-                  preload="metadata"
+                  preload="none"
                   className="chapter-lightbox-video"
                 />
               )}

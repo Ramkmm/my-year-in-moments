@@ -237,7 +237,7 @@ export function ShareView({ slug, onGoHome }: { slug: string; onGoHome: () => vo
             src={primary.url}
             controls
             playsInline
-            preload="metadata"
+            preload="none"
             className={heroMode ? 'share-hero-video' : 'memory-video'}
           />
           <button

@@ -131,7 +131,7 @@ export function ChapterAttachmentsStrip({
           return (
             <div className="chapter-att-video-tile" key={`${att.storagePath}-${index}`}>
               {att.url ? (
-                <video src={att.url} controls playsInline preload="metadata" />
+                <video src={att.url} controls playsInline preload="none" />
               ) : (
                 <div className="chapter-att-missing">Video unavailable</div>
               )}

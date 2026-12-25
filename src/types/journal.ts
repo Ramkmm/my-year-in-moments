@@ -308,6 +308,33 @@ export type GroupMomentWithPhotos = {
   replies: GroupMomentReplyRow[];
 };
 
+export type GroupRealtimeEvent =
+  | {
+      kind: 'moment_insert';
+      groupId: string;
+      moment: GroupMomentRow;
+      ts: number;
+    }
+  | {
+      kind: 'moment_photo_insert';
+      groupId: string;
+      photo: GroupMomentPhotoRow;
+      ts: number;
+    }
+  | {
+      kind: 'reply_insert';
+      groupId: string;
+      reply: GroupMomentReplyRow;
+      ts: number;
+    }
+  | {
+      kind: 'meeting_change';
+      groupId: string;
+      eventType: 'INSERT' | 'UPDATE' | 'DELETE';
+      meeting: GroupMeetingRow;
+      ts: number;
+    };
+
 export type Stat = { value: string; label: string; icon: string };
 
 export type AttachmentKind = 'image' | 'video' | 'pdf' | 'word' | 'excel' | 'ppt' | 'file';

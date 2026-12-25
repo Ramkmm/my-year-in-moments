@@ -286,20 +286,175 @@ export function inferMimeType(file: File): string {
   return inferMimeTypeFromName(file.name);
 }
 
+const SIGNED_URL_TTL_SECONDS = 3600;
+const SIGNED_URL_CACHE_MS = 50 * 60 * 1000;
+const signedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
+export function clearSignedUrlCache(): void {
+  signedUrlCache.clear();
+}
+
+function replaceFileExtension(name: string | undefined, mimeType: string): string {
+  const ext = extensionForMime(mimeType, name);
+  if (!name || !name.trim()) return `upload.${ext}`;
+  const clean = name.trim();
+  if (/\.[a-z0-9]{1,8}$/i.test(clean)) {
+    return clean.replace(/\.[a-z0-9]{1,8}$/i, `.${ext}`);
+  }
+  return `${clean}.${ext}`;
+}
+
+function canvasToBlob(
+  canvas: HTMLCanvasElement,
+  mimeType: string,
+  quality: number
+): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    try {
+      canvas.toBlob((blob) => resolve(blob), mimeType, quality);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function prepareImageUpload(
+  input: Blob,
+  originalName?: string,
+  maxDimension = 1600
+): Promise<{ blob: Blob; mimeType: string; name: string }> {
+  const rawMime =
+    input.type || (originalName ? inferMimeTypeFromName(originalName) : 'application/octet-stream');
+  const lowerMime = rawMime.toLowerCase();
+  const baseName = originalName || 'attachment';
+
+  // Skip non-images, GIFs (preserve animation), SVGs, or non-DOM environments.
+  if (
+    !lowerMime.startsWith('image/') ||
+    lowerMime === 'image/gif' ||
+    lowerMime === 'image/svg+xml' ||
+    typeof document === 'undefined'
+  ) {
+    const buffer = await input.arrayBuffer();
+    return {
+      blob: new Blob([buffer], { type: rawMime }),
+      mimeType: rawMime,
+      name: baseName,
+    };
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  let objectUrl = '';
+  try {
+    let sourceWidth = 0;
+    let sourceHeight = 0;
+    let drawSource: CanvasImageSource;
+
+    if (typeof createImageBitmap === 'function') {
+      bitmap = await createImageBitmap(input);
+      sourceWidth = bitmap.width;
+      sourceHeight = bitmap.height;
+      drawSource = bitmap;
+    } else {
+      objectUrl = URL.createObjectURL(input);
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Could not decode image for compression.'));
+        el.src = objectUrl;
+      });
+      sourceWidth = img.naturalWidth || img.width;
+      sourceHeight = img.naturalHeight || img.height;
+      drawSource = img;
+    }
+
+    if (!sourceWidth || !sourceHeight) {
+      const buffer = await input.arrayBuffer();
+      return { blob: new Blob([buffer], { type: rawMime }), mimeType: rawMime, name: baseName };
+    }
+
+    const largest = Math.max(sourceWidth, sourceHeight);
+    const scale = largest > maxDimension ? maxDimension / largest : 1;
+    const targetWidth = Math.max(1, Math.round(sourceWidth * scale));
+    const targetHeight = Math.max(1, Math.round(sourceHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      const buffer = await input.arrayBuffer();
+      return { blob: new Blob([buffer], { type: rawMime }), mimeType: rawMime, name: baseName };
+    }
+
+    ctx.drawImage(drawSource, 0, 0, targetWidth, targetHeight);
+
+    let encoded = await canvasToBlob(canvas, 'image/webp', 0.82);
+    if (!encoded || encoded.type !== 'image/webp') {
+      encoded = await canvasToBlob(canvas, 'image/jpeg', 0.82);
+    }
+
+    if (encoded && (scale < 1 || encoded.size < input.size)) {
+      const nextMime = encoded.type || 'image/jpeg';
+      return {
+        blob: encoded,
+        mimeType: nextMime,
+        name: replaceFileExtension(originalName, nextMime),
+      };
+    }
+  } catch {
+    // Fall back to original bytes if a browser cannot decode a niche image codec.
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') {
+      bitmap.close();
+    }
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  const buffer = await input.arrayBuffer();
+  return {
+    blob: new Blob([buffer], { type: rawMime }),
+    mimeType: rawMime,
+    name: baseName,
+  };
+}
+
 export async function signStoragePaths(paths: string[]): Promise<Record<string, string>> {
   const unique = Array.from(new Set(paths.filter((p) => Boolean(p) && !isStaticDemoImage(p))));
   if (unique.length === 0) return {};
 
-  const supabase = requireSupabase();
+  const now = Date.now();
   const signedMap: Record<string, string> = {};
+  const uncached: string[] = [];
+
+  for (const path of unique) {
+    const cached = signedUrlCache.get(path);
+    if (cached && cached.expiresAt > now) {
+      signedMap[path] = cached.url;
+    } else {
+      uncached.push(path);
+    }
+  }
+
+  if (uncached.length === 0) {
+    return signedMap;
+  }
+
+  const supabase = requireSupabase();
 
   try {
-    const { data, error } = await supabase.storage.from(BUCKET).createSignedUrls(unique, 3600);
+    const { data, error } = await supabase.storage
+      .from(BUCKET)
+      .createSignedUrls(uncached, SIGNED_URL_TTL_SECONDS);
     if (!error && Array.isArray(data)) {
+      const cacheUntil = Date.now() + SIGNED_URL_CACHE_MS;
       data.forEach((item, idx) => {
-        const key = item.path || unique[idx];
+        const key = item.path || uncached[idx];
         if (key && item.signedUrl) {
           signedMap[key] = item.signedUrl;
+          signedUrlCache.set(key, { url: item.signedUrl, expiresAt: cacheUntil });
         }
       });
     }
@@ -309,14 +464,20 @@ export async function signStoragePaths(paths: string[]): Promise<Record<string, 
 
   // Fallback to individual createSignedUrl calls for any path that failed batch signing,
   // so one missing/corrupted object never blanks out other cards.
-  const missing = unique.filter((path) => !signedMap[path]);
+  const missing = uncached.filter((path) => !signedMap[path]);
   if (missing.length > 0) {
     await Promise.all(
       missing.map(async (path) => {
         try {
-          const res = await supabase.storage.from(BUCKET).createSignedUrl(path, 3600);
+          const res = await supabase.storage
+            .from(BUCKET)
+            .createSignedUrl(path, SIGNED_URL_TTL_SECONDS);
           if (!res.error && res.data?.signedUrl) {
             signedMap[path] = res.data.signedUrl;
+            signedUrlCache.set(path, {
+              url: res.data.signedUrl,
+              expiresAt: Date.now() + SIGNED_URL_CACHE_MS,
+            });
           }
         } catch {
           // Ignore individual missing object errors.
@@ -466,15 +627,13 @@ export async function uploadProfileAvatar(
   previousAvatarUrl?: string | null
 ): Promise<{ storagePath: string; signedUrl: string }> {
   const supabase = requireSupabase();
-  const buffer = await file.arrayBuffer();
-  const mimeType = file.type || 'image/jpeg';
-  const blob = new Blob([buffer], { type: mimeType });
-  const ext = extensionForMime(mimeType, originalName);
+  const prepared = await prepareImageUpload(file, originalName, 1200);
+  const ext = extensionForMime(prepared.mimeType, prepared.name);
   const uniqueName = `${crypto.randomUUID()}.${ext}`;
   const storagePath = `${userId}/profile/${uniqueName}`;
 
-  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
-    contentType: mimeType,
+  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
+    contentType: prepared.mimeType,
     upsert: false,
   });
 
@@ -484,6 +643,7 @@ export async function uploadProfileAvatar(
 
   // Remove previous profile photo object in moments bucket if replaced.
   if (previousAvatarUrl && previousAvatarUrl.startsWith(`${userId}/profile/`)) {
+    signedUrlCache.delete(previousAvatarUrl);
     await supabase.storage.from(BUCKET).remove([previousAvatarUrl]).catch(() => {});
   }
 
@@ -494,6 +654,7 @@ export async function uploadProfileAvatar(
 export async function removeProfileAvatarObject(userId: string, avatarPath: string | null): Promise<void> {
   if (!avatarPath || !avatarPath.startsWith(`${userId}/profile/`)) return;
   const supabase = requireSupabase();
+  signedUrlCache.delete(avatarPath);
   await supabase.storage.from(BUCKET).remove([avatarPath]).catch(() => {});
 }
 
@@ -679,16 +840,13 @@ async function uploadPhotoAndRecord(
   caption?: string | null
 ): Promise<MomentPhotoRow> {
   const supabase = requireSupabase();
-  const buffer = await file.arrayBuffer();
-  const mimeType =
-    file.type || (originalName ? inferMimeTypeFromName(originalName) : 'application/octet-stream');
-  const blob = new Blob([buffer], { type: mimeType });
-  const ext = extensionForMime(mimeType, originalName);
+  const prepared = await prepareImageUpload(file, originalName, 1600);
+  const ext = extensionForMime(prepared.mimeType, prepared.name);
   const uniqueName = `${crypto.randomUUID()}.${ext}`;
   const storagePath = `${userId}/${chapterId}/${uniqueName}`;
 
-  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
-    contentType: mimeType,
+  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
+    contentType: prepared.mimeType,
     upsert: false,
   });
 
@@ -702,8 +860,8 @@ async function uploadPhotoAndRecord(
       chapter_id: chapterId,
       owner_id: userId,
       storage_path: storagePath,
-      mime_type: mimeType,
-      size_bytes: blob.size,
+      mime_type: prepared.mimeType,
+      size_bytes: prepared.blob.size,
       caption: caption ?? originalName ?? null,
       sort_order: sortOrder,
     })
@@ -712,6 +870,7 @@ async function uploadPhotoAndRecord(
 
   if (insertErr || !photoRow) {
     // Roll back uploaded storage object so orphaned files never remain on quota rejection.
+    signedUrlCache.delete(storagePath);
     await supabase.storage.from(BUCKET).remove([storagePath]).catch(() => {});
     throw new Error(formatCloudError(insertErr ?? new Error('Could not save photo metadata.'), 'upload'));
   }
@@ -724,6 +883,7 @@ async function deletePhotoRecordAndObject(photo: Pick<MomentPhotoRow, 'id' | 'st
   const { error: rowErr } = await supabase.from('moment_photos').delete().eq('id', photo.id);
   if (rowErr) throw new Error(formatCloudError(rowErr));
 
+  signedUrlCache.delete(photo.storage_path);
   const { error: storageErr } = await supabase.storage.from(BUCKET).remove([photo.storage_path]);
   if (storageErr) {
     throw new Error(formatCloudError(storageErr));
@@ -1205,15 +1365,13 @@ export async function uploadGroupAvatar(
   previousAvatarPath?: string | null
 ): Promise<{ storagePath: string; signedUrl: string }> {
   const supabase = requireSupabase();
-  const buffer = await file.arrayBuffer();
-  const mimeType = file.type || 'image/jpeg';
-  const blob = new Blob([buffer], { type: mimeType });
-  const ext = extensionForMime(mimeType, originalName);
+  const prepared = await prepareImageUpload(file, originalName, 1200);
+  const ext = extensionForMime(prepared.mimeType, prepared.name);
   const uniqueName = `${crypto.randomUUID()}.${ext}`;
   const storagePath = `groups/${groupId}/profile/${uniqueName}`;
 
-  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
-    contentType: mimeType,
+  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
+    contentType: prepared.mimeType,
     upsert: false,
   });
 
@@ -1227,11 +1385,13 @@ export async function uploadGroupAvatar(
     .eq('id', groupId);
 
   if (dbErr) {
+    signedUrlCache.delete(storagePath);
     await supabase.storage.from(BUCKET).remove([storagePath]).catch(() => {});
     throw new Error(formatCloudError(dbErr, 'group'));
   }
 
   if (previousAvatarPath && previousAvatarPath.startsWith(`groups/${groupId}/profile/`)) {
+    signedUrlCache.delete(previousAvatarPath);
     await supabase.storage.from(BUCKET).remove([previousAvatarPath]).catch(() => {});
   }
 
@@ -1248,6 +1408,7 @@ export async function removeGroupAvatar(groupId: string, avatarPath: string | nu
   if (error) throw new Error(formatCloudError(error, 'group'));
 
   if (avatarPath && avatarPath.startsWith(`groups/${groupId}/profile/`)) {
+    signedUrlCache.delete(avatarPath);
     await supabase.storage.from(BUCKET).remove([avatarPath]).catch(() => {});
   }
 }
@@ -1259,15 +1420,13 @@ export async function uploadGroupBanner(
   previousBannerPath?: string | null
 ): Promise<{ storagePath: string; signedUrl: string }> {
   const supabase = requireSupabase();
-  const buffer = await file.arrayBuffer();
-  const mimeType = file.type || 'image/jpeg';
-  const blob = new Blob([buffer], { type: mimeType });
-  const ext = extensionForMime(mimeType, originalName);
+  const prepared = await prepareImageUpload(file, originalName, 1200);
+  const ext = extensionForMime(prepared.mimeType, prepared.name);
   const uniqueName = `${crypto.randomUUID()}.${ext}`;
   const storagePath = `groups/${groupId}/banner/${uniqueName}`;
 
-  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
-    contentType: mimeType,
+  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
+    contentType: prepared.mimeType,
     upsert: false,
   });
 
@@ -1281,11 +1440,13 @@ export async function uploadGroupBanner(
     .eq('id', groupId);
 
   if (dbErr) {
+    signedUrlCache.delete(storagePath);
     await supabase.storage.from(BUCKET).remove([storagePath]).catch(() => {});
     throw new Error(formatCloudError(dbErr, 'group'));
   }
 
   if (previousBannerPath && previousBannerPath.startsWith(`groups/${groupId}/banner/`)) {
+    signedUrlCache.delete(previousBannerPath);
     await supabase.storage.from(BUCKET).remove([previousBannerPath]).catch(() => {});
   }
 
@@ -1302,6 +1463,7 @@ export async function removeGroupBanner(groupId: string, bannerPath: string | nu
   if (error) throw new Error(formatCloudError(error, 'group'));
 
   if (bannerPath && bannerPath.startsWith(`groups/${groupId}/banner/`)) {
+    signedUrlCache.delete(bannerPath);
     await supabase.storage.from(BUCKET).remove([bannerPath]).catch(() => {});
   }
 }
@@ -1312,7 +1474,7 @@ export function buildGroupMeetingShareUrl(groupId: string, meetingId: string): s
   return `${origin}/#group=${encodeURIComponent(groupId)}&meeting=${encodeURIComponent(meetingId)}`;
 }
 
-function normalizeGroupMeetingRow(raw: Record<string, unknown>): GroupMeetingRow {
+export function normalizeGroupMeetingRow(raw: Record<string, unknown>): GroupMeetingRow {
   const rawMode = String(raw.mode ?? 'video').toLowerCase();
   const mode: GroupMeetingMode = rawMode === 'voice' ? 'voice' : 'video';
   const rawInvited = Array.isArray(raw.invited_user_ids)
@@ -1570,7 +1732,7 @@ function isMissingColumnError(err: unknown): boolean {
   );
 }
 
-function normalizeGroupMomentRow(raw: Record<string, unknown>): GroupMomentRow {
+export function normalizeGroupMomentRow(raw: Record<string, unknown>): GroupMomentRow {
   return {
     id: String(raw.id ?? ''),
     group_id: String(raw.group_id ?? ''),
@@ -1584,7 +1746,7 @@ function normalizeGroupMomentRow(raw: Record<string, unknown>): GroupMomentRow {
   };
 }
 
-function normalizeGroupMomentPhotoRow(raw: Record<string, unknown>): GroupMomentPhotoRow {
+export function normalizeGroupMomentPhotoRow(raw: Record<string, unknown>): GroupMomentPhotoRow {
   return {
     id: String(raw.id ?? ''),
     moment_id: String(raw.moment_id ?? raw.group_moment_id ?? ''),
@@ -1597,7 +1759,7 @@ function normalizeGroupMomentPhotoRow(raw: Record<string, unknown>): GroupMoment
   };
 }
 
-function normalizeGroupMomentReplyRow(raw: Record<string, unknown>): GroupMomentReplyRow {
+export function normalizeGroupMomentReplyRow(raw: Record<string, unknown>): GroupMomentReplyRow {
   return {
     id: String(raw.id ?? ''),
     moment_id: String(raw.moment_id ?? raw.group_moment_id ?? ''),
@@ -1753,20 +1915,18 @@ async function uploadGroupMomentAttachments(
   try {
     for (let idx = 0; idx < files.length; idx++) {
       const file = files[idx];
-      const buffer = await file.arrayBuffer();
-      const mimeType = inferMimeType(file);
-      const blob = new Blob([buffer], { type: mimeType });
-      const ext = extensionForMime(mimeType, file.name);
+      const prepared = await prepareImageUpload(file, file.name, 1600);
+      const ext = extensionForMime(prepared.mimeType, prepared.name);
       const safeBase =
-        file.name
+        prepared.name
           .replace(/[^a-zA-Z0-9._-]+/g, '-')
           .replace(/^-+|-+$/g, '')
           .slice(0, 64) || `${crypto.randomUUID()}.${ext}`;
       const storagePath = `groups/${groupId}/moments/${momentId}/${crypto.randomUUID().slice(0, 8)}-${safeBase}`;
       const sortOrder = startSortOrder + idx;
 
-      const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
-        contentType: mimeType,
+      const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
+        contentType: prepared.mimeType,
         upsert: false,
       });
 
@@ -1781,8 +1941,8 @@ async function uploadGroupMomentAttachments(
           group_id: groupId,
           owner_id: userId,
           storage_path: storagePath,
-          mime_type: mimeType,
-          size_bytes: blob.size,
+          mime_type: prepared.mimeType,
+          size_bytes: prepared.blob.size,
           caption: file.name || null,
           sort_order: sortOrder,
         },
@@ -1790,8 +1950,8 @@ async function uploadGroupMomentAttachments(
           moment_id: momentId,
           owner_id: userId,
           storage_path: storagePath,
-          mime_type: mimeType,
-          size_bytes: blob.size,
+          mime_type: prepared.mimeType,
+          size_bytes: prepared.blob.size,
           caption: file.name || null,
           sort_order: sortOrder,
         },
@@ -1799,16 +1959,16 @@ async function uploadGroupMomentAttachments(
           moment_id: momentId,
           uploaded_by: userId,
           storage_path: storagePath,
-          mime_type: mimeType,
-          size_bytes: blob.size,
+          mime_type: prepared.mimeType,
+          size_bytes: prepared.blob.size,
           caption: file.name || null,
           sort_order: sortOrder,
         },
         {
           moment_id: momentId,
           storage_path: storagePath,
-          mime_type: mimeType,
-          size_bytes: blob.size,
+          mime_type: prepared.mimeType,
+          size_bytes: prepared.blob.size,
           sort_order: sortOrder,
         },
       ];
@@ -1880,6 +2040,7 @@ export async function deleteGroupMomentAttachment(photo: GroupMomentPhotoRow): P
     .eq('storage_path', photo.storage_path)
     .limit(1);
   if (!remaining || remaining.length === 0) {
+    signedUrlCache.delete(photo.storage_path);
     await supabase.storage.from(BUCKET).remove([photo.storage_path]).catch(() => {});
   }
 }
@@ -1970,18 +2131,16 @@ export async function uploadCallSharedFile(
   }
 
   const supabase = requireSupabase();
-  const buffer = await file.arrayBuffer();
-  const mimeType = inferMimeType(file);
-  const blob = new Blob([buffer], { type: mimeType });
+  const prepared = await prepareImageUpload(file, file.name, 1600);
   const safeBase =
-    file.name
+    prepared.name
       .replace(/[^a-zA-Z0-9._-]+/g, '-')
       .replace(/^-+|-+$/g, '')
-      .slice(0, 64) || `attachment.${extensionForMime(mimeType, file.name)}`;
+      .slice(0, 64) || `attachment.${extensionForMime(prepared.mimeType, prepared.name)}`;
   const storagePath = `groups/${groupId}/calls/${meetingId}/${crypto.randomUUID().slice(0, 8)}-${safeBase}`;
 
-  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, blob, {
-    contentType: mimeType,
+  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
+    contentType: prepared.mimeType,
     upsert: false,
   });
 
@@ -1993,8 +2152,8 @@ export async function uploadCallSharedFile(
   return {
     storagePath,
     signedUrl: signed[storagePath] ?? '',
-    mimeType,
-    sizeBytes: blob.size,
+    mimeType: prepared.mimeType,
+    sizeBytes: prepared.blob.size,
     fileName: file.name || safeBase,
   };
 }
@@ -2165,6 +2324,7 @@ export async function deleteGroupMoment(momentId: string, photos: GroupMomentPho
       .eq('storage_path', photo.storage_path)
       .limit(1);
     if (!remaining || remaining.length === 0) {
+      signedUrlCache.delete(photo.storage_path);
       await supabase.storage.from(BUCKET).remove([photo.storage_path]).catch(() => {});
     }
   }

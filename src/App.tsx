@@ -55,6 +55,7 @@ import { ShareControls } from './components/ShareControls';
 import { ShareView } from './components/ShareView';
 import {
   bundleToStory,
+  clearSignedUrlCache,
   createCloudYearbook,
   deleteCloudYearbook,
   describePlanSummary,
@@ -67,6 +68,10 @@ import {
   getLocalTodayIsoDate,
   importLocalStoryToCloud,
   inferMimeType,
+  normalizeGroupMeetingRow,
+  normalizeGroupMomentPhotoRow,
+  normalizeGroupMomentReplyRow,
+  normalizeGroupMomentRow,
   saveCloudYearbook,
   signAvatarUrl,
   toggleYearbookPublicShare,
@@ -106,6 +111,7 @@ import {
   type CloudYearbookBundle,
   type EventCategory,
   type GroupOccasionToday,
+  type GroupRealtimeEvent,
   type Moment,
   type MomentScope,
   type PlanLimitRow,
@@ -335,7 +341,7 @@ function MainApp({
     date: string;
     keys: Record<string, boolean>;
   }>({ userId: '', date: '', keys: {} });
-  const [lastGroupActivity, setLastGroupActivity] = useState<{ groupId: string; ts: number } | null>(null);
+  const [lastGroupActivity, setLastGroupActivity] = useState<GroupRealtimeEvent | null>(null);
   const groupsOpenRef = useRef<boolean>(false);
   const activeViewedGroupIdRef = useRef<string>('');
   const userGroupIdsRef = useRef<Set<string>>(new Set());
@@ -514,6 +520,7 @@ function MainApp({
 
       if (event === 'SIGNED_OUT' || !nextUser) {
         // Strictly clear all authenticated state & signed URLs from memory on logout.
+        clearSignedUrlCache();
         setProfile(null);
         setAvatarSignedUrl('');
         setPlanLimits(null);
@@ -949,7 +956,12 @@ function MainApp({
       .catch(() => {});
 
     const client = supabase;
-    const handleIncomingGroupActivity = async (groupId: string, authorId: string) => {
+    const handleIncomingGroupActivity = async (
+      groupId: string,
+      authorId: string,
+      realtimeEvent: GroupRealtimeEvent,
+      markUnread = true
+    ) => {
       if (!groupId || authorId === authUser.id) return;
 
       if (!userGroupIdsRef.current.has(groupId)) {
@@ -963,10 +975,12 @@ function MainApp({
 
       if (!userGroupIdsRef.current.has(groupId)) return;
 
-      setLastGroupActivity({ groupId, ts: Date.now() });
-      const currentlyViewing = groupsOpenRef.current && activeViewedGroupIdRef.current === groupId;
-      if (!currentlyViewing) {
-        setUnreadGroupIds((prev) => (prev[groupId] ? prev : { ...prev, [groupId]: true }));
+      setLastGroupActivity(realtimeEvent);
+      if (markUnread) {
+        const currentlyViewing = groupsOpenRef.current && activeViewedGroupIdRef.current === groupId;
+        if (!currentlyViewing) {
+          setUnreadGroupIds((prev) => (prev[groupId] ? prev : { ...prev, [groupId]: true }));
+        }
       }
     };
 
@@ -977,13 +991,69 @@ function MainApp({
         { event: 'INSERT', schema: 'public', table: 'group_moments' },
         (payload) => {
           const row = (payload.new ?? {}) as Record<string, unknown>;
-          const groupId = String(row.group_id ?? '');
-          const momentId = String(row.id ?? '');
-          const authorId = String(row.author_id ?? row.created_by ?? row.owner_id ?? row.user_id ?? '');
-          if (momentId && groupId) {
-            momentToGroupRef.current.set(momentId, groupId);
+          const moment = normalizeGroupMomentRow(row);
+          if (!moment.id || !moment.group_id) return;
+          momentToGroupRef.current.set(moment.id, moment.group_id);
+          void handleIncomingGroupActivity(
+            moment.group_id,
+            moment.author_id,
+            {
+              kind: 'moment_insert',
+              groupId: moment.group_id,
+              moment,
+              ts: Date.now(),
+            },
+            true
+          );
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'group_moment_photos' },
+        (payload) => {
+          const row = (payload.new ?? {}) as Record<string, unknown>;
+          const photo = normalizeGroupMomentPhotoRow(row);
+          const ownerId = String(row.owner_id ?? row.uploaded_by ?? '');
+          if (!photo.moment_id || !photo.storage_path || ownerId === authUser.id) return;
+
+          const directGroupId = String(row.group_id ?? '');
+          const cachedGroupId = directGroupId || momentToGroupRef.current.get(photo.moment_id) || '';
+          if (cachedGroupId) {
+            void handleIncomingGroupActivity(
+              cachedGroupId,
+              ownerId,
+              {
+                kind: 'moment_photo_insert',
+                groupId: cachedGroupId,
+                photo,
+                ts: Date.now(),
+              },
+              false
+            );
+            return;
           }
-          void handleIncomingGroupActivity(groupId, authorId);
+
+          void client
+            .from('group_moments')
+            .select('group_id')
+            .eq('id', photo.moment_id)
+            .maybeSingle<{ group_id: string }>()
+            .then(({ data }) => {
+              if (data?.group_id) {
+                momentToGroupRef.current.set(photo.moment_id, data.group_id);
+                void handleIncomingGroupActivity(
+                  data.group_id,
+                  ownerId,
+                  {
+                    kind: 'moment_photo_insert',
+                    groupId: data.group_id,
+                    photo,
+                    ts: Date.now(),
+                  },
+                  false
+                );
+              }
+            });
         }
       )
       .on(
@@ -991,25 +1061,44 @@ function MainApp({
         { event: 'INSERT', schema: 'public', table: 'group_moment_replies' },
         (payload) => {
           const row = (payload.new ?? {}) as Record<string, unknown>;
-          const momentId = String(row.moment_id ?? row.group_moment_id ?? '');
-          const authorId = String(row.author_id ?? row.user_id ?? row.created_by ?? '');
-          if (!momentId || authorId === authUser.id) return;
+          const reply = normalizeGroupMomentReplyRow(row);
+          if (!reply.moment_id || reply.author_id === authUser.id) return;
 
-          const cachedGroupId = momentToGroupRef.current.get(momentId);
+          const cachedGroupId = momentToGroupRef.current.get(reply.moment_id);
           if (cachedGroupId) {
-            void handleIncomingGroupActivity(cachedGroupId, authorId);
+            void handleIncomingGroupActivity(
+              cachedGroupId,
+              reply.author_id,
+              {
+                kind: 'reply_insert',
+                groupId: cachedGroupId,
+                reply,
+                ts: Date.now(),
+              },
+              true
+            );
             return;
           }
 
           void client
             .from('group_moments')
             .select('group_id')
-            .eq('id', momentId)
+            .eq('id', reply.moment_id)
             .maybeSingle<{ group_id: string }>()
             .then(({ data }) => {
               if (data?.group_id) {
-                momentToGroupRef.current.set(momentId, data.group_id);
-                void handleIncomingGroupActivity(data.group_id, authorId);
+                momentToGroupRef.current.set(reply.moment_id, data.group_id);
+                void handleIncomingGroupActivity(
+                  data.group_id,
+                  reply.author_id,
+                  {
+                    kind: 'reply_insert',
+                    groupId: data.group_id,
+                    reply,
+                    ts: Date.now(),
+                  },
+                  true
+                );
               }
             });
         }
@@ -1020,13 +1109,20 @@ function MainApp({
         (payload) => {
           const row = ((payload.new && Object.keys(payload.new).length > 0 ? payload.new : payload.old) ??
             {}) as Record<string, unknown>;
-          const groupId = String(row.group_id ?? '');
-          const hostId = String(row.host_id ?? row.created_by ?? '');
-          if (!groupId) return;
-          if (payload.eventType === 'INSERT' && hostId !== authUser.id) {
-            void handleIncomingGroupActivity(groupId, hostId);
-          } else if (userGroupIdsRef.current.has(groupId)) {
-            setLastGroupActivity({ groupId, ts: Date.now() });
+          const meeting = normalizeGroupMeetingRow(row);
+          if (!meeting.group_id) return;
+          const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
+          const realtimeEvent: GroupRealtimeEvent = {
+            kind: 'meeting_change',
+            groupId: meeting.group_id,
+            eventType,
+            meeting,
+            ts: Date.now(),
+          };
+          if (eventType === 'INSERT' && meeting.host_id !== authUser.id) {
+            void handleIncomingGroupActivity(meeting.group_id, meeting.host_id, realtimeEvent, true);
+          } else if (userGroupIdsRef.current.has(meeting.group_id)) {
+            setLastGroupActivity(realtimeEvent);
           }
         }
       )
@@ -1112,7 +1208,7 @@ function MainApp({
               </button>
               <button type="button" className="nav-auth-btn" onClick={() => setProfileOpen(true)}>
                 {avatarSignedUrl ? (
-                  <img src={avatarSignedUrl} alt="" className="nav-avatar-thumb" />
+                  <img src={avatarSignedUrl} alt="" className="nav-avatar-thumb" loading="lazy" />
                 ) : (
                   <UserIcon size={13} />
                 )}{' '}
@@ -1657,7 +1753,7 @@ function MainApp({
                         src={primary.url}
                         controls
                         playsInline
-                        preload="metadata"
+                        preload="none"
                         className="memory-video"
                       />
                       <button
