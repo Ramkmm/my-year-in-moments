@@ -57,6 +57,8 @@ export interface PlanLimitRow {
   can_use_group_memes: boolean;
   can_use_ai_suggestions: boolean;
   max_call_minutes: number;
+  can_upload_videos: boolean;
+  max_file_size_bytes: number;
 }
 
 export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
@@ -72,6 +74,8 @@ export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
     can_use_group_memes: false,
     can_use_ai_suggestions: false,
     max_call_minutes: 0,
+    can_upload_videos: false,
+    max_file_size_bytes: 5 * 1024 * 1024,
   },
   pro: {
     tier: 'pro',
@@ -85,6 +89,8 @@ export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
     can_use_group_memes: false,
     can_use_ai_suggestions: false,
     max_call_minutes: 0,
+    can_upload_videos: true,
+    max_file_size_bytes: 15 * 1024 * 1024,
   },
   prime: {
     tier: 'prime',
@@ -98,6 +104,8 @@ export const DEFAULT_PLAN_LIMITS: Record<PlanTier, PlanLimitRow> = {
     can_use_group_memes: true,
     can_use_ai_suggestions: true,
     max_call_minutes: 60,
+    can_upload_videos: true,
+    max_file_size_bytes: 50 * 1024 * 1024,
   },
 };
 

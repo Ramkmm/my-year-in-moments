@@ -101,6 +101,14 @@ export function PlansModal({
                 enabled: true,
               },
               {
+                label: `Up to ${formatBytes(lim.max_file_size_bytes)} per uploaded file`,
+                enabled: true,
+              },
+              {
+                label: 'Video (MP4) uploads in chapters & circles',
+                enabled: lim.can_upload_videos,
+              },
+              {
                 label: !lim.can_create_groups
                   ? 'Join invited private groups (creating groups locked)'
                   : lim.max_private_groups < 0

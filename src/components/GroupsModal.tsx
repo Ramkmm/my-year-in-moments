@@ -1115,26 +1115,44 @@ export function GroupsModal({
     );
   };
 
-  const handlePickMomentFiles = (fileList: FileList | null) => {
+  const maxGroupFileBytes =
+    planLimit.max_file_size_bytes > 0 ? planLimit.max_file_size_bytes : MAX_GROUP_ATTACHMENT_BYTES;
+
+  const queueValidatedGroupFiles = (
+    fileList: FileList | null,
+    applyItems: React.Dispatch<React.SetStateAction<QueuedAttachment[]>>
+  ) => {
     if (!fileList || fileList.length === 0) return;
     setError('');
     const nextItems: QueuedAttachment[] = [];
     for (const file of Array.from(fileList)) {
       if (!isSupportedGroupAttachment(file)) {
-        setError(`"${file.name}" is not a supported image, MP4 video, or PDF file.`);
-        continue;
-      }
-      if (file.size > MAX_GROUP_ATTACHMENT_BYTES) {
-        setError(`"${file.name}" exceeds the 50 MB per-file limit (${formatBytes(file.size)}).`);
+        setError(`"${file.name}" is not a supported image, MP4 video, PDF, Word, or Excel file.`);
         continue;
       }
       const kind = getAttachmentKind(file.type, file.name);
-      const previewUrl = kind === 'pdf' ? '' : URL.createObjectURL(file);
+      if (kind === 'video' && !planLimit.can_upload_videos) {
+        setError(`"${file.name}": Video uploads require a Pro or Prime plan.`);
+        continue;
+      }
+      if (file.size > maxGroupFileBytes) {
+        setError(
+          `"${file.name}" exceeds your ${profile.plan.toUpperCase()} plan limit of ${formatBytes(
+            maxGroupFileBytes
+          )} per file.`
+        );
+        continue;
+      }
+      const previewUrl = kind === 'image' ? URL.createObjectURL(file) : '';
       nextItems.push({ id: crypto.randomUUID(), file, previewUrl, kind });
     }
     if (nextItems.length > 0) {
-      setMomentAttachments((prev) => [...prev, ...nextItems]);
+      applyItems((prev) => [...prev, ...nextItems]);
     }
+  };
+
+  const handlePickMomentFiles = (fileList: FileList | null) => {
+    queueValidatedGroupFiles(fileList, setMomentAttachments);
   };
 
   const removeQueuedAttachment = (id: string) => {
@@ -1238,25 +1256,7 @@ export function GroupsModal({
   };
 
   const handlePickEditFiles = (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    setError('');
-    const nextItems: QueuedAttachment[] = [];
-    for (const file of Array.from(fileList)) {
-      if (!isSupportedGroupAttachment(file)) {
-        setError(`"${file.name}" is not a supported image, MP4 video, PDF, Word, or Excel file.`);
-        continue;
-      }
-      if (file.size > MAX_GROUP_ATTACHMENT_BYTES) {
-        setError(`"${file.name}" exceeds the 50 MB per-file limit (${formatBytes(file.size)}).`);
-        continue;
-      }
-      const kind = getAttachmentKind(file.type, file.name);
-      const previewUrl = kind === 'image' ? URL.createObjectURL(file) : '';
-      nextItems.push({ id: crypto.randomUUID(), file, previewUrl, kind });
-    }
-    if (nextItems.length > 0) {
-      setEditAttachments((prev) => [...prev, ...nextItems]);
-    }
+    queueValidatedGroupFiles(fileList, setEditAttachments);
   };
 
   const removeQueuedEditAttachment = (id: string) => {
@@ -2669,7 +2669,7 @@ export function GroupsModal({
                         <Upload size={13} />{' '}
                         {momentAttachments.length > 0
                           ? `Add more files (${momentAttachments.length} selected)`
-                          : 'Attach photos, MP4, PDF, Word, or Excel (max 50 MB each)'}
+                          : `Attach photos, ${planLimit.can_upload_videos ? 'MP4, ' : ''}PDF, Word, or Excel (max ${formatBytes(maxGroupFileBytes)} each)`}
                         <input
                           type="file"
                           multiple
@@ -4025,6 +4025,8 @@ export function GroupsModal({
           currentUserAvatarUrl={resolveAuthor(userId).avatarSrc}
           isGroupOwner={isSelectedExactOwner}
           maxCallMinutes={primeMaxCallMinutes}
+          canUploadVideos={planLimit.can_upload_videos}
+          maxFileSizeBytes={maxGroupFileBytes}
           resolveParticipant={resolveAuthor}
           onEndMeeting={(meetingId, reason) => handleEndMeeting(meetingId, reason)}
           onLeave={(reason) => {

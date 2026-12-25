@@ -294,6 +294,181 @@ export function clearSignedUrlCache(): void {
   signedUrlCache.clear();
 }
 
+function isIkStoragePath(path: string | null | undefined): boolean {
+  return Boolean(path && path.startsWith('ik:'));
+}
+
+function extractIkNormalizedPath(path: string): string {
+  const body = path.startsWith('ik:') ? path.slice(3) : path;
+  const sepIdx = body.indexOf('|');
+  const rawFilePath = (sepIdx >= 0 ? body.slice(sepIdx + 1) : body).trim();
+  return `/${rawFilePath.replace(/^\/+/, '')}`;
+}
+
+function isOwnedStoragePath(
+  path: string | null | undefined,
+  legacyPrefix: string,
+  ikPrefix: string
+): path is string {
+  if (!path) return false;
+  if (isIkStoragePath(path)) {
+    return extractIkNormalizedPath(path).startsWith(ikPrefix);
+  }
+  return path.startsWith(legacyPrefix);
+}
+
+async function getSupabaseAccessToken(): Promise<string> {
+  const supabase = requireSupabase();
+  const { data } = await supabase.auth.getSession();
+  return data.session?.access_token ?? '';
+}
+
+type ImageKitAuthResponse = {
+  token: string;
+  expire: number;
+  signature: string;
+  publicKey: string;
+  urlEndpoint: string;
+  uploadUrl: string;
+};
+
+async function uploadStorageObject(params: {
+  file: Blob;
+  originalName?: string;
+  legacyStoragePath: string;
+  ikFolder: string;
+  maxDimension: number;
+}): Promise<{
+  storagePath: string;
+  mimeType: string;
+  sizeBytes: number;
+  name: string;
+}> {
+  const supabase = requireSupabase();
+  const prepared = await prepareImageUpload(params.file, params.originalName, params.maxDimension);
+  const accessToken = await getSupabaseAccessToken();
+
+  if (accessToken) {
+    const authRes = await fetch('/api/storage/imagekit-auth', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        mimeType: prepared.mimeType,
+        sizeBytes: prepared.blob.size,
+        folder: params.ikFolder,
+        fileName: prepared.name,
+      }),
+    });
+
+    if (authRes.status !== 503) {
+      const authJson = (await authRes.json().catch(() => ({}))) as Partial<ImageKitAuthResponse> & {
+        error?: string;
+      };
+      if (!authRes.ok) {
+        throw new Error(authJson.error || `Upload authorization failed (${authRes.status}).`);
+      }
+      if (!authJson.uploadUrl || !authJson.signature || !authJson.token || !authJson.publicKey) {
+        throw new Error('Invalid ImageKit authorization payload.');
+      }
+
+      const form = new FormData();
+      form.append('file', prepared.blob, prepared.name);
+      form.append('fileName', prepared.name);
+      form.append('folder', params.ikFolder);
+      form.append('useUniqueFileName', 'true');
+      form.append('isPrivateFile', 'true');
+      form.append('token', authJson.token);
+      form.append('expire', String(authJson.expire ?? ''));
+      form.append('signature', authJson.signature);
+      form.append('publicKey', authJson.publicKey);
+
+      const ikRes = await fetch(authJson.uploadUrl, {
+        method: 'POST',
+        body: form,
+      });
+
+      const ikData = (await ikRes.json().catch(() => ({}))) as {
+        fileId?: string;
+        filePath?: string;
+        size?: number;
+        message?: string;
+      };
+
+      if (!ikRes.ok || !ikData.fileId || !ikData.filePath) {
+        throw new Error(ikData.message || `ImageKit upload failed (${ikRes.status}).`);
+      }
+
+      return {
+        storagePath: `ik:${ikData.fileId}|${ikData.filePath}`,
+        mimeType: prepared.mimeType,
+        sizeBytes: prepared.blob.size,
+        name: prepared.name,
+      };
+    }
+  }
+
+  // Graceful fallback to legacy Supabase Storage only when ImageKit is not configured on the server (503).
+  const ext = extensionForMime(prepared.mimeType, prepared.name);
+  const legacyPath = params.legacyStoragePath.includes('.')
+    ? params.legacyStoragePath
+    : `${params.legacyStoragePath}.${ext}`;
+
+  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(legacyPath, prepared.blob, {
+    contentType: prepared.mimeType,
+    upsert: false,
+  });
+
+  if (uploadErr) {
+    throw new Error(formatCloudError(uploadErr, 'upload'));
+  }
+
+  return {
+    storagePath: legacyPath,
+    mimeType: prepared.mimeType,
+    sizeBytes: prepared.blob.size,
+    name: prepared.name,
+  };
+}
+
+async function deleteStorageObjectPaths(paths: string[]): Promise<void> {
+  const unique = Array.from(new Set(paths.filter((p) => Boolean(p) && !isStaticDemoImage(p))));
+  if (unique.length === 0) return;
+
+  for (const p of unique) {
+    signedUrlCache.delete(p);
+  }
+
+  const ikPaths = unique.filter(isIkStoragePath);
+  const legacyPaths = unique.filter((p) => !isIkStoragePath(p));
+
+  if (ikPaths.length > 0) {
+    const accessToken = await getSupabaseAccessToken();
+    const res = await fetch('/api/storage/imagekit-delete', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      },
+      body: JSON.stringify({ paths: ikPaths }),
+    });
+    if (!res.ok && res.status !== 503) {
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(json.error || `Failed to delete media (${res.status}).`);
+    }
+  }
+
+  if (legacyPaths.length > 0) {
+    const supabase = requireSupabase();
+    const { error } = await supabase.storage.from(BUCKET).remove(legacyPaths);
+    if (error) {
+      throw new Error(formatCloudError(error));
+    }
+  }
+}
+
 function replaceFileExtension(name: string | undefined, mimeType: string): string {
   const ext = extensionForMime(mimeType, name);
   if (!name || !name.trim()) return `upload.${ext}`;
@@ -442,16 +617,51 @@ export async function signStoragePaths(paths: string[]): Promise<Record<string, 
     return signedMap;
   }
 
+  const ikUncached = uncached.filter(isIkStoragePath);
+  const legacyUncached = uncached.filter((p) => !isIkStoragePath(p));
+
+  if (ikUncached.length > 0) {
+    try {
+      const accessToken = await getSupabaseAccessToken();
+      const signRes = await fetch('/api/storage/imagekit-sign', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
+        body: JSON.stringify({ paths: ikUncached }),
+      });
+      if (signRes.ok) {
+        const signJson = (await signRes.json().catch(() => ({}))) as {
+          signedUrls?: Record<string, string>;
+        };
+        const cacheUntil = Date.now() + SIGNED_URL_CACHE_MS;
+        for (const [k, url] of Object.entries(signJson.signedUrls ?? {})) {
+          if (k && url) {
+            signedMap[k] = url;
+            signedUrlCache.set(k, { url, expiresAt: cacheUntil });
+          }
+        }
+      }
+    } catch {
+      // Ignore transient ImageKit signing failures so remaining cards still render.
+    }
+  }
+
+  if (legacyUncached.length === 0) {
+    return signedMap;
+  }
+
   const supabase = requireSupabase();
 
   try {
     const { data, error } = await supabase.storage
       .from(BUCKET)
-      .createSignedUrls(uncached, SIGNED_URL_TTL_SECONDS);
+      .createSignedUrls(legacyUncached, SIGNED_URL_TTL_SECONDS);
     if (!error && Array.isArray(data)) {
       const cacheUntil = Date.now() + SIGNED_URL_CACHE_MS;
       data.forEach((item, idx) => {
-        const key = item.path || uncached[idx];
+        const key = item.path || legacyUncached[idx];
         if (key && item.signedUrl) {
           signedMap[key] = item.signedUrl;
           signedUrlCache.set(key, { url: item.signedUrl, expiresAt: cacheUntil });
@@ -464,7 +674,7 @@ export async function signStoragePaths(paths: string[]): Promise<Record<string, 
 
   // Fallback to individual createSignedUrl calls for any path that failed batch signing,
   // so one missing/corrupted object never blanks out other cards.
-  const missing = uncached.filter((path) => !signedMap[path]);
+  const missing = legacyUncached.filter((path) => !signedMap[path]);
   if (missing.length > 0) {
     await Promise.all(
       missing.map(async (path) => {
@@ -539,6 +749,8 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       can_use_group_memes: false,
       can_use_ai_suggestions: false,
       max_call_minutes: 0,
+      can_upload_videos: false,
+      max_file_size_bytes: 5 * 1024 * 1024,
     },
     pro: {
       tier: 'pro',
@@ -552,6 +764,8 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       can_use_group_memes: false,
       can_use_ai_suggestions: false,
       max_call_minutes: 0,
+      can_upload_videos: true,
+      max_file_size_bytes: 15 * 1024 * 1024,
     },
     prime: {
       tier: 'prime',
@@ -565,6 +779,8 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       can_use_group_memes: true,
       can_use_ai_suggestions: true,
       max_call_minutes: 60,
+      can_upload_videos: true,
+      max_file_size_bytes: 50 * 1024 * 1024,
     },
   };
 
@@ -578,6 +794,12 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
       !Number.isNaN(Number(raw.max_call_minutes))
         ? Number(raw.max_call_minutes)
         : base.max_call_minutes;
+    const parsedMaxFile =
+      raw.max_file_size_bytes !== undefined &&
+      raw.max_file_size_bytes !== null &&
+      !Number.isNaN(Number(raw.max_file_size_bytes))
+        ? Number(raw.max_file_size_bytes)
+        : base.max_file_size_bytes;
     fallbackLimits[tier] = {
       tier,
       storage_limit_bytes:
@@ -605,6 +827,9 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
           ? raw.can_use_ai_suggestions
           : base.can_use_ai_suggestions,
       max_call_minutes: parsedMaxCall,
+      can_upload_videos:
+        typeof raw.can_upload_videos === 'boolean' ? raw.can_upload_videos : base.can_upload_videos,
+      max_file_size_bytes: parsedMaxFile,
     };
   }
 
@@ -626,36 +851,33 @@ export async function uploadProfileAvatar(
   originalName?: string,
   previousAvatarUrl?: string | null
 ): Promise<{ storagePath: string; signedUrl: string }> {
-  const supabase = requireSupabase();
-  const prepared = await prepareImageUpload(file, originalName, 1200);
-  const ext = extensionForMime(prepared.mimeType, prepared.name);
-  const uniqueName = `${crypto.randomUUID()}.${ext}`;
-  const storagePath = `${userId}/profile/${uniqueName}`;
-
-  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
-    contentType: prepared.mimeType,
-    upsert: false,
+  const uploaded = await uploadStorageObject({
+    file,
+    originalName,
+    legacyStoragePath: `${userId}/profile/${crypto.randomUUID()}`,
+    ikFolder: `/moments365days/${userId}/profile`,
+    maxDimension: 1200,
   });
 
-  if (uploadErr) {
-    throw new Error(formatCloudError(uploadErr, 'upload'));
+  if (
+    isOwnedStoragePath(
+      previousAvatarUrl,
+      `${userId}/profile/`,
+      `/moments365days/${userId}/profile/`
+    )
+  ) {
+    await deleteStorageObjectPaths([previousAvatarUrl]).catch(() => {});
   }
 
-  // Remove previous profile photo object in moments bucket if replaced.
-  if (previousAvatarUrl && previousAvatarUrl.startsWith(`${userId}/profile/`)) {
-    signedUrlCache.delete(previousAvatarUrl);
-    await supabase.storage.from(BUCKET).remove([previousAvatarUrl]).catch(() => {});
-  }
-
-  const signedUrl = await signAvatarUrl(storagePath);
-  return { storagePath, signedUrl };
+  const signedUrl = await signAvatarUrl(uploaded.storagePath);
+  return { storagePath: uploaded.storagePath, signedUrl };
 }
 
 export async function removeProfileAvatarObject(userId: string, avatarPath: string | null): Promise<void> {
-  if (!avatarPath || !avatarPath.startsWith(`${userId}/profile/`)) return;
-  const supabase = requireSupabase();
-  signedUrlCache.delete(avatarPath);
-  await supabase.storage.from(BUCKET).remove([avatarPath]).catch(() => {});
+  if (!isOwnedStoragePath(avatarPath, `${userId}/profile/`, `/moments365days/${userId}/profile/`)) {
+    return;
+  }
+  await deleteStorageObjectPaths([avatarPath]).catch(() => {});
 }
 
 export async function updateUserProfile(
@@ -840,28 +1062,22 @@ async function uploadPhotoAndRecord(
   caption?: string | null
 ): Promise<MomentPhotoRow> {
   const supabase = requireSupabase();
-  const prepared = await prepareImageUpload(file, originalName, 1600);
-  const ext = extensionForMime(prepared.mimeType, prepared.name);
-  const uniqueName = `${crypto.randomUUID()}.${ext}`;
-  const storagePath = `${userId}/${chapterId}/${uniqueName}`;
-
-  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
-    contentType: prepared.mimeType,
-    upsert: false,
+  const uploaded = await uploadStorageObject({
+    file,
+    originalName,
+    legacyStoragePath: `${userId}/${chapterId}/${crypto.randomUUID()}`,
+    ikFolder: `/moments365days/${userId}/${chapterId}`,
+    maxDimension: 1600,
   });
-
-  if (uploadErr) {
-    throw new Error(formatCloudError(uploadErr, 'upload'));
-  }
 
   const { data: photoRow, error: insertErr } = await supabase
     .from('moment_photos')
     .insert({
       chapter_id: chapterId,
       owner_id: userId,
-      storage_path: storagePath,
-      mime_type: prepared.mimeType,
-      size_bytes: prepared.blob.size,
+      storage_path: uploaded.storagePath,
+      mime_type: uploaded.mimeType,
+      size_bytes: uploaded.sizeBytes,
       caption: caption ?? originalName ?? null,
       sort_order: sortOrder,
     })
@@ -870,8 +1086,7 @@ async function uploadPhotoAndRecord(
 
   if (insertErr || !photoRow) {
     // Roll back uploaded storage object so orphaned files never remain on quota rejection.
-    signedUrlCache.delete(storagePath);
-    await supabase.storage.from(BUCKET).remove([storagePath]).catch(() => {});
+    await deleteStorageObjectPaths([uploaded.storagePath]).catch(() => {});
     throw new Error(formatCloudError(insertErr ?? new Error('Could not save photo metadata.'), 'upload'));
   }
 
@@ -883,11 +1098,7 @@ async function deletePhotoRecordAndObject(photo: Pick<MomentPhotoRow, 'id' | 'st
   const { error: rowErr } = await supabase.from('moment_photos').delete().eq('id', photo.id);
   if (rowErr) throw new Error(formatCloudError(rowErr));
 
-  signedUrlCache.delete(photo.storage_path);
-  const { error: storageErr } = await supabase.storage.from(BUCKET).remove([photo.storage_path]);
-  if (storageErr) {
-    throw new Error(formatCloudError(storageErr));
-  }
+  await deleteStorageObjectPaths([photo.storage_path]);
 }
 
 export type PendingCloudUpload = {
@@ -1179,6 +1390,7 @@ export async function importLocalStoryToCloud(userId: string, localStory: Story)
   if (ybErr || !yearbook) throw new Error(formatCloudError(ybErr));
 
   const uploadedPaths: string[] = [];
+  const uploadedCoverPaths: string[] = [];
   const uploadedPhotoIds: string[] = [];
   try {
     for (let idx = 0; idx < moments.length; idx++) {
@@ -1210,17 +1422,18 @@ export async function importLocalStoryToCloud(userId: string, localStory: Story)
             att.name ?? null
           );
           uploadedPhotoIds.push(photoRow.id);
+          uploadedPaths.push(photoRow.storage_path);
           if (getAttachmentKind(photoRow.mime_type, photoRow.storage_path) === 'image') {
-            uploadedPaths.push(photoRow.storage_path);
+            uploadedCoverPaths.push(photoRow.storage_path);
           }
         }
       }
     }
 
-    if (uploadedPaths.length > 0) {
+    if (uploadedCoverPaths.length > 0) {
       const { error: coverErr } = await supabase
         .from('yearbooks')
-        .update({ cover_photo_path: uploadedPaths[1] ?? uploadedPaths[0] })
+        .update({ cover_photo_path: uploadedCoverPaths[1] ?? uploadedCoverPaths[0] })
         .eq('id', yearbook.id)
         .eq('owner_id', userId);
       if (coverErr) throw new Error(formatCloudError(coverErr));
@@ -1231,7 +1444,7 @@ export async function importLocalStoryToCloud(userId: string, localStory: Story)
       await supabase.from('moment_photos').delete().in('id', uploadedPhotoIds);
     }
     if (uploadedPaths.length > 0) {
-      await supabase.storage.from(BUCKET).remove(uploadedPaths).catch(() => {});
+      await deleteStorageObjectPaths(uploadedPaths).catch(() => {});
     }
     await supabase.from('chapters').delete().eq('yearbook_id', yearbook.id).eq('owner_id', userId);
     await supabase.from('yearbooks').delete().eq('id', yearbook.id).eq('owner_id', userId);
@@ -1365,38 +1578,36 @@ export async function uploadGroupAvatar(
   previousAvatarPath?: string | null
 ): Promise<{ storagePath: string; signedUrl: string }> {
   const supabase = requireSupabase();
-  const prepared = await prepareImageUpload(file, originalName, 1200);
-  const ext = extensionForMime(prepared.mimeType, prepared.name);
-  const uniqueName = `${crypto.randomUUID()}.${ext}`;
-  const storagePath = `groups/${groupId}/profile/${uniqueName}`;
-
-  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
-    contentType: prepared.mimeType,
-    upsert: false,
+  const uploaded = await uploadStorageObject({
+    file,
+    originalName,
+    legacyStoragePath: `groups/${groupId}/profile/${crypto.randomUUID()}`,
+    ikFolder: `/moments365days/groups/${groupId}/profile`,
+    maxDimension: 1200,
   });
-
-  if (uploadErr) {
-    throw new Error(formatCloudError(uploadErr, 'upload'));
-  }
 
   const { error: dbErr } = await supabase
     .from('private_groups')
-    .update({ avatar_path: storagePath })
+    .update({ avatar_path: uploaded.storagePath })
     .eq('id', groupId);
 
   if (dbErr) {
-    signedUrlCache.delete(storagePath);
-    await supabase.storage.from(BUCKET).remove([storagePath]).catch(() => {});
+    await deleteStorageObjectPaths([uploaded.storagePath]).catch(() => {});
     throw new Error(formatCloudError(dbErr, 'group'));
   }
 
-  if (previousAvatarPath && previousAvatarPath.startsWith(`groups/${groupId}/profile/`)) {
-    signedUrlCache.delete(previousAvatarPath);
-    await supabase.storage.from(BUCKET).remove([previousAvatarPath]).catch(() => {});
+  if (
+    isOwnedStoragePath(
+      previousAvatarPath,
+      `groups/${groupId}/profile/`,
+      `/moments365days/groups/${groupId}/profile/`
+    )
+  ) {
+    await deleteStorageObjectPaths([previousAvatarPath]).catch(() => {});
   }
 
-  const signed = await signStoragePaths([storagePath]);
-  return { storagePath, signedUrl: signed[storagePath] ?? '' };
+  const signed = await signStoragePaths([uploaded.storagePath]);
+  return { storagePath: uploaded.storagePath, signedUrl: signed[uploaded.storagePath] ?? '' };
 }
 
 export async function removeGroupAvatar(groupId: string, avatarPath: string | null): Promise<void> {
@@ -1407,9 +1618,14 @@ export async function removeGroupAvatar(groupId: string, avatarPath: string | nu
     .eq('id', groupId);
   if (error) throw new Error(formatCloudError(error, 'group'));
 
-  if (avatarPath && avatarPath.startsWith(`groups/${groupId}/profile/`)) {
-    signedUrlCache.delete(avatarPath);
-    await supabase.storage.from(BUCKET).remove([avatarPath]).catch(() => {});
+  if (
+    isOwnedStoragePath(
+      avatarPath,
+      `groups/${groupId}/profile/`,
+      `/moments365days/groups/${groupId}/profile/`
+    )
+  ) {
+    await deleteStorageObjectPaths([avatarPath]).catch(() => {});
   }
 }
 
@@ -1420,38 +1636,36 @@ export async function uploadGroupBanner(
   previousBannerPath?: string | null
 ): Promise<{ storagePath: string; signedUrl: string }> {
   const supabase = requireSupabase();
-  const prepared = await prepareImageUpload(file, originalName, 1200);
-  const ext = extensionForMime(prepared.mimeType, prepared.name);
-  const uniqueName = `${crypto.randomUUID()}.${ext}`;
-  const storagePath = `groups/${groupId}/banner/${uniqueName}`;
-
-  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
-    contentType: prepared.mimeType,
-    upsert: false,
+  const uploaded = await uploadStorageObject({
+    file,
+    originalName,
+    legacyStoragePath: `groups/${groupId}/banner/${crypto.randomUUID()}`,
+    ikFolder: `/moments365days/groups/${groupId}/banner`,
+    maxDimension: 1200,
   });
-
-  if (uploadErr) {
-    throw new Error(formatCloudError(uploadErr, 'upload'));
-  }
 
   const { error: dbErr } = await supabase
     .from('private_groups')
-    .update({ banner_path: storagePath })
+    .update({ banner_path: uploaded.storagePath })
     .eq('id', groupId);
 
   if (dbErr) {
-    signedUrlCache.delete(storagePath);
-    await supabase.storage.from(BUCKET).remove([storagePath]).catch(() => {});
+    await deleteStorageObjectPaths([uploaded.storagePath]).catch(() => {});
     throw new Error(formatCloudError(dbErr, 'group'));
   }
 
-  if (previousBannerPath && previousBannerPath.startsWith(`groups/${groupId}/banner/`)) {
-    signedUrlCache.delete(previousBannerPath);
-    await supabase.storage.from(BUCKET).remove([previousBannerPath]).catch(() => {});
+  if (
+    isOwnedStoragePath(
+      previousBannerPath,
+      `groups/${groupId}/banner/`,
+      `/moments365days/groups/${groupId}/banner/`
+    )
+  ) {
+    await deleteStorageObjectPaths([previousBannerPath]).catch(() => {});
   }
 
-  const signed = await signStoragePaths([storagePath]);
-  return { storagePath, signedUrl: signed[storagePath] ?? '' };
+  const signed = await signStoragePaths([uploaded.storagePath]);
+  return { storagePath: uploaded.storagePath, signedUrl: signed[uploaded.storagePath] ?? '' };
 }
 
 export async function removeGroupBanner(groupId: string, bannerPath: string | null): Promise<void> {
@@ -1462,9 +1676,14 @@ export async function removeGroupBanner(groupId: string, bannerPath: string | nu
     .eq('id', groupId);
   if (error) throw new Error(formatCloudError(error, 'group'));
 
-  if (bannerPath && bannerPath.startsWith(`groups/${groupId}/banner/`)) {
-    signedUrlCache.delete(bannerPath);
-    await supabase.storage.from(BUCKET).remove([bannerPath]).catch(() => {});
+  if (
+    isOwnedStoragePath(
+      bannerPath,
+      `groups/${groupId}/banner/`,
+      `/moments365days/groups/${groupId}/banner/`
+    )
+  ) {
+    await deleteStorageObjectPaths([bannerPath]).catch(() => {});
   }
 }
 
@@ -1915,60 +2134,55 @@ async function uploadGroupMomentAttachments(
   try {
     for (let idx = 0; idx < files.length; idx++) {
       const file = files[idx];
-      const prepared = await prepareImageUpload(file, file.name, 1600);
-      const ext = extensionForMime(prepared.mimeType, prepared.name);
       const safeBase =
-        prepared.name
+        file.name
           .replace(/[^a-zA-Z0-9._-]+/g, '-')
           .replace(/^-+|-+$/g, '')
-          .slice(0, 64) || `${crypto.randomUUID()}.${ext}`;
-      const storagePath = `groups/${groupId}/moments/${momentId}/${crypto.randomUUID().slice(0, 8)}-${safeBase}`;
-      const sortOrder = startSortOrder + idx;
-
-      const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
-        contentType: prepared.mimeType,
-        upsert: false,
+          .slice(0, 64) || 'attachment';
+      const uploaded = await uploadStorageObject({
+        file,
+        originalName: file.name,
+        legacyStoragePath: `groups/${groupId}/moments/${momentId}/${crypto.randomUUID().slice(0, 8)}-${safeBase}`,
+        ikFolder: `/moments365days/groups/${groupId}/moments/${momentId}`,
+        maxDimension: 1600,
       });
-
-      if (uploadErr) {
-        throw new Error(formatCloudError(uploadErr, 'upload'));
-      }
-      uploadedPaths.push(storagePath);
+      const sortOrder = startSortOrder + idx;
+      uploadedPaths.push(uploaded.storagePath);
 
       const photoPayloads: Record<string, unknown>[] = [
         {
           moment_id: momentId,
           group_id: groupId,
           owner_id: userId,
-          storage_path: storagePath,
-          mime_type: prepared.mimeType,
-          size_bytes: prepared.blob.size,
+          storage_path: uploaded.storagePath,
+          mime_type: uploaded.mimeType,
+          size_bytes: uploaded.sizeBytes,
           caption: file.name || null,
           sort_order: sortOrder,
         },
         {
           moment_id: momentId,
           owner_id: userId,
-          storage_path: storagePath,
-          mime_type: prepared.mimeType,
-          size_bytes: prepared.blob.size,
+          storage_path: uploaded.storagePath,
+          mime_type: uploaded.mimeType,
+          size_bytes: uploaded.sizeBytes,
           caption: file.name || null,
           sort_order: sortOrder,
         },
         {
           moment_id: momentId,
           uploaded_by: userId,
-          storage_path: storagePath,
-          mime_type: prepared.mimeType,
-          size_bytes: prepared.blob.size,
+          storage_path: uploaded.storagePath,
+          mime_type: uploaded.mimeType,
+          size_bytes: uploaded.sizeBytes,
           caption: file.name || null,
           sort_order: sortOrder,
         },
         {
           moment_id: momentId,
-          storage_path: storagePath,
-          mime_type: prepared.mimeType,
-          size_bytes: prepared.blob.size,
+          storage_path: uploaded.storagePath,
+          mime_type: uploaded.mimeType,
+          size_bytes: uploaded.sizeBytes,
           sort_order: sortOrder,
         },
       ];
@@ -2007,7 +2221,7 @@ async function uploadGroupMomentAttachments(
       await supabase.from('group_moment_photos').delete().in('id', insertedPhotoIds);
     }
     if (uploadedPaths.length > 0) {
-      await supabase.storage.from(BUCKET).remove(uploadedPaths).catch(() => {});
+      await deleteStorageObjectPaths(uploadedPaths).catch(() => {});
     }
     throw err;
   }
@@ -2040,8 +2254,7 @@ export async function deleteGroupMomentAttachment(photo: GroupMomentPhotoRow): P
     .eq('storage_path', photo.storage_path)
     .limit(1);
   if (!remaining || remaining.length === 0) {
-    signedUrlCache.delete(photo.storage_path);
-    await supabase.storage.from(BUCKET).remove([photo.storage_path]).catch(() => {});
+    await deleteStorageObjectPaths([photo.storage_path]).catch(() => {});
   }
 }
 
@@ -2130,30 +2343,25 @@ export async function uploadCallSharedFile(
     throw new Error(`"${file.name}" exceeds the 50 MB per-file limit (${formatBytes(file.size)}).`);
   }
 
-  const supabase = requireSupabase();
-  const prepared = await prepareImageUpload(file, file.name, 1600);
   const safeBase =
-    prepared.name
+    file.name
       .replace(/[^a-zA-Z0-9._-]+/g, '-')
       .replace(/^-+|-+$/g, '')
-      .slice(0, 64) || `attachment.${extensionForMime(prepared.mimeType, prepared.name)}`;
-  const storagePath = `groups/${groupId}/calls/${meetingId}/${crypto.randomUUID().slice(0, 8)}-${safeBase}`;
-
-  const { error: uploadErr } = await supabase.storage.from(BUCKET).upload(storagePath, prepared.blob, {
-    contentType: prepared.mimeType,
-    upsert: false,
+      .slice(0, 64) || 'attachment';
+  const uploaded = await uploadStorageObject({
+    file,
+    originalName: file.name,
+    legacyStoragePath: `groups/${groupId}/calls/${meetingId}/${crypto.randomUUID().slice(0, 8)}-${safeBase}`,
+    ikFolder: `/moments365days/groups/${groupId}/calls/${meetingId}`,
+    maxDimension: 1600,
   });
 
-  if (uploadErr) {
-    throw new Error(formatCloudError(uploadErr, 'upload'));
-  }
-
-  const signed = await signStoragePaths([storagePath]);
+  const signed = await signStoragePaths([uploaded.storagePath]);
   return {
-    storagePath,
-    signedUrl: signed[storagePath] ?? '',
-    mimeType: prepared.mimeType,
-    sizeBytes: prepared.blob.size,
+    storagePath: uploaded.storagePath,
+    signedUrl: signed[uploaded.storagePath] ?? '',
+    mimeType: uploaded.mimeType,
+    sizeBytes: uploaded.sizeBytes,
     fileName: file.name || safeBase,
   };
 }
@@ -2324,8 +2532,7 @@ export async function deleteGroupMoment(momentId: string, photos: GroupMomentPho
       .eq('storage_path', photo.storage_path)
       .limit(1);
     if (!remaining || remaining.length === 0) {
-      signedUrlCache.delete(photo.storage_path);
-      await supabase.storage.from(BUCKET).remove([photo.storage_path]).catch(() => {});
+      await deleteStorageObjectPaths([photo.storage_path]).catch(() => {});
     }
   }
 

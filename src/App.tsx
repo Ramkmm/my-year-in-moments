@@ -2972,6 +2972,11 @@ function Editor({
                           const files = Array.from(input.files ?? []);
                           if (files.length === 0) return;
 
+                          const activeEditorLimit =
+                            isCloud && profile && planLimits ? planLimits[profile.plan] : null;
+                          const maxFileBytes =
+                            activeEditorLimit?.max_file_size_bytes ?? MAX_CHAPTER_ATTACHMENT_BYTES;
+                          const canUploadVideos = activeEditorLimit ? activeEditorLimit.can_upload_videos : true;
                           const validFiles: File[] = [];
                           for (const file of files) {
                             if (!isSupportedChapterAttachment(file)) {
@@ -2980,8 +2985,16 @@ function Editor({
                               );
                               continue;
                             }
-                            if (file.size > MAX_CHAPTER_ATTACHMENT_BYTES) {
-                              setUploadError(`${file.name} exceeds the 50 MB per-file limit.`);
+                            if (getAttachmentKind(file.type, file.name) === 'video' && !canUploadVideos) {
+                              setUploadError(
+                                `"${file.name}": Video uploads require a Pro or Prime plan.`
+                              );
+                              continue;
+                            }
+                            if (file.size > maxFileBytes) {
+                              setUploadError(
+                                `"${file.name}" exceeds your ${(profile?.plan ?? 'free').toUpperCase()} plan limit of ${formatBytes(maxFileBytes)} per file.`
+                              );
                               continue;
                             }
                             validFiles.push(file);

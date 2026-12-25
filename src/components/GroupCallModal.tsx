@@ -338,6 +338,8 @@ export function GroupCallModal({
   currentUserAvatarUrl,
   isGroupOwner = false,
   maxCallMinutes = 60,
+  canUploadVideos = true,
+  maxFileSizeBytes = MAX_GROUP_ATTACHMENT_BYTES,
   resolveParticipant,
   onEndMeeting,
   onLeave,
@@ -350,6 +352,8 @@ export function GroupCallModal({
   currentUserAvatarUrl?: string;
   isGroupOwner?: boolean;
   maxCallMinutes?: number;
+  canUploadVideos?: boolean;
+  maxFileSizeBytes?: number;
   resolveParticipant: (userId: string) => { label: string; avatarSrc: string };
   onEndMeeting: (meetingId: string, reason?: string) => Promise<void>;
   onLeave: (reason?: string) => void;
@@ -1342,8 +1346,13 @@ export function GroupCallModal({
       setChatError('Unsupported file format. Choose an image, MP4 video, PDF, Word, Excel, or PPT file.');
       return;
     }
-    if (file.size > MAX_GROUP_ATTACHMENT_BYTES) {
-      setChatError(`"${file.name}" exceeds the 50 MB per-file limit (${formatBytes(file.size)}).`);
+    if (getAttachmentKind(file.type, file.name) === 'video' && !canUploadVideos) {
+      setChatError(`"${file.name}": Video uploads require a Pro or Prime plan.`);
+      return;
+    }
+    const effectiveMaxBytes = maxFileSizeBytes > 0 ? maxFileSizeBytes : MAX_GROUP_ATTACHMENT_BYTES;
+    if (file.size > effectiveMaxBytes) {
+      setChatError(`"${file.name}" exceeds your plan's ${formatBytes(effectiveMaxBytes)} per-file limit.`);
       return;
     }
 
@@ -1980,7 +1989,9 @@ export function GroupCallModal({
                   type="button"
                   className="share-chip webrtc-attach-btn"
                   disabled={uploadingChatFile}
-                  title="Share photo, PDF, Word, Excel, PPT, or MP4 (up to 50 MB)"
+                  title={`Share photo, PDF, Word, Excel, PPT${canUploadVideos ? ', or MP4' : ''} (up to ${formatBytes(
+                    maxFileSizeBytes > 0 ? maxFileSizeBytes : MAX_GROUP_ATTACHMENT_BYTES
+                  )})`}
                   onClick={() => chatFileInputRef.current?.click()}
                 >
                   {uploadingChatFile ? <FileText size={14} /> : <Paperclip size={14} />}
