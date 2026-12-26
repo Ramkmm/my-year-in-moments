@@ -124,6 +124,7 @@ export interface OtherOccasion {
 export interface ProfileRow {
   id: string;
   email: string;
+  phone?: string | null;
   display_name: string | null;
   avatar_url: string | null;
   date_of_birth: string | null;
@@ -254,6 +255,8 @@ export interface PrivateGroupRow {
 
 export const MAX_BUSINESS_GROUP_PRODUCTS = 15;
 
+export type ProductContactMode = 'external' | 'whatsapp' | 'contact';
+
 export interface GroupBusinessProductRow {
   id: string;
   group_id: string;
@@ -263,6 +266,8 @@ export interface GroupBusinessProductRow {
   description: string;
   photo_path: string | null;
   external_buy_url: string;
+  contact_mode: ProductContactMode;
+  seller_contact: string;
   sort_order: number;
   created_at: string;
   updated_at?: string;

@@ -16,10 +16,12 @@ import {
   FileText,
   Film,
   Flag,
+  Globe,
   Lock,
   Mail,
   MapPin,
   Maximize2,
+  MessageCircle,
   MessageSquare,
   Pencil,
   Phone,
@@ -47,6 +49,7 @@ import {
   blockGroupMember,
   buildGroupMeetingShareUrl,
   canUserAccessMeeting,
+  createGroupBusinessProduct,
   createGroupInvite,
   createGroupMeeting,
   createGroupMoment,
@@ -75,9 +78,9 @@ import {
   reorderGroupBusinessProducts,
   repostGroupMoment,
   reportGroupContent,
-  saveGroupBusinessProduct,
   signStoragePaths,
   unblockGroupUser,
+  updateGroupBusinessProduct,
   updateGroupMoment,
   updateGroupReportStatus,
   uploadGroupAvatar,
@@ -130,8 +133,33 @@ import {
   type GroupWithRole,
   type MomentTextStyle,
   type PlanLimitRow,
+  type ProductContactMode,
   type ProfileRow,
 } from '../types/journal';
+
+const PRODUCT_COUNTRY_CODES = [
+  { code: '+91', label: 'India (+91)' },
+  { code: '+1', label: 'US / Canada (+1)' },
+  { code: '+44', label: 'UK (+44)' },
+  { code: '+971', label: 'UAE (+971)' },
+  { code: '+65', label: 'Singapore (+65)' },
+  { code: '+61', label: 'Australia (+61)' },
+];
+
+function splitPhoneForWhatsapp(raw: string | null | undefined): { code: string; number: string } {
+  const cleaned = (raw ?? '').trim().replace(/[\s()-]/g, '');
+  if (!cleaned) return { code: '+91', number: '' };
+  for (const item of PRODUCT_COUNTRY_CODES) {
+    if (cleaned.startsWith(item.code)) {
+      return { code: item.code, number: cleaned.slice(item.code.length).replace(/\D/g, '') };
+    }
+  }
+  const digits = cleaned.replace(/\D/g, '');
+  if (digits.startsWith('91') && digits.length > 10) {
+    return { code: '+91', number: digits.slice(2) };
+  }
+  return { code: '+91', number: digits };
+}
 
 type QueuedAttachment = {
   id: string;
@@ -478,7 +506,11 @@ export function GroupsModal({
   const [prodTitle, setProdTitle] = useState('');
   const [prodPrice, setProdPrice] = useState('');
   const [prodDesc, setProdDesc] = useState('');
+  const [prodContactMode, setProdContactMode] = useState<ProductContactMode>('external');
   const [prodUrl, setProdUrl] = useState('');
+  const [prodWaCountry, setProdWaCountry] = useState('+91');
+  const [prodWaNumber, setProdWaNumber] = useState('');
+  const [prodSellerContact, setProdSellerContact] = useState('');
   const [prodPhotoFile, setProdPhotoFile] = useState<File | null>(null);
   const [prodPhotoPreview, setProdPhotoPreview] = useState('');
   const [prodExistingPhotoPath, setProdExistingPhotoPath] = useState<string | null>(null);
@@ -1039,10 +1071,24 @@ export function GroupsModal({
     setProdTitle('');
     setProdPrice('');
     setProdDesc('');
+    setProdContactMode('external');
     setProdUrl('');
+    const preWa = splitPhoneForWhatsapp(profile.phone);
+    setProdWaCountry(preWa.code);
+    setProdWaNumber(preWa.number);
+    setProdSellerContact(profile.phone || profile.email || '');
     setProdPhotoFile(null);
     setProdPhotoPreview('');
     setProdExistingPhotoPath(null);
+  };
+
+  const openNewProductForm = () => {
+    resetProductForm();
+    const preWa = splitPhoneForWhatsapp(profile.phone);
+    setProdWaCountry(preWa.code);
+    setProdWaNumber(preWa.number);
+    setProdSellerContact(profile.phone || profile.email || '');
+    setProductFormOpen(true);
   };
 
   const startEditProduct = (prod: GroupBusinessProductRow) => {
@@ -1056,7 +1102,19 @@ export function GroupsModal({
     setProdTitle(prod.title);
     setProdPrice(String(prod.price_inr));
     setProdDesc(prod.description);
-    setProdUrl(prod.external_buy_url);
+    const mode: ProductContactMode = prod.contact_mode ?? 'external';
+    setProdContactMode(mode);
+    setProdUrl(prod.external_buy_url || '');
+    const defaultWa = splitPhoneForWhatsapp(
+      mode === 'whatsapp' && prod.seller_contact ? prod.seller_contact : profile.phone
+    );
+    setProdWaCountry(defaultWa.code);
+    setProdWaNumber(defaultWa.number);
+    setProdSellerContact(
+      mode === 'contact' && prod.seller_contact
+        ? prod.seller_contact
+        : profile.phone || profile.email || ''
+    );
     setProdPhotoFile(null);
     setProdExistingPhotoPath(prod.photo_path);
     setProdPhotoPreview(prod.photo_path ? productPhotoUrls[prod.photo_path] ?? '' : '');
@@ -1071,18 +1129,43 @@ export function GroupsModal({
     try {
       const existing = businessProducts.find((p) => p.id === editingProductId);
       const sortOrder = existing ? existing.sort_order : businessProducts.length;
-      await saveGroupBusinessProduct({
-        id: editingProductId || undefined,
-        groupId: selectedGroup.id,
-        ownerId: userId,
-        title: prodTitle,
-        priceInr: Number(prodPrice || 0),
-        description: prodDesc,
-        externalBuyUrl: prodUrl,
-        photoFile: prodPhotoFile,
-        existingPhotoPath: prodExistingPhotoPath,
-        sortOrder,
-      });
+      const sellerContact =
+        prodContactMode === 'whatsapp'
+          ? `${prodWaCountry}${prodWaNumber.replace(/\D/g, '')}`
+          : prodContactMode === 'contact'
+            ? prodSellerContact.trim()
+            : '';
+
+      if (editingProductId) {
+        await updateGroupBusinessProduct({
+          id: editingProductId,
+          groupId: selectedGroup.id,
+          ownerId: userId,
+          title: prodTitle,
+          priceInr: Number(prodPrice || 0),
+          description: prodDesc,
+          contactMode: prodContactMode,
+          sellerContact,
+          externalBuyUrl: prodContactMode === 'external' ? prodUrl : '',
+          photoFile: prodPhotoFile,
+          existingPhotoPath: prodExistingPhotoPath,
+          sortOrder,
+        });
+      } else {
+        await createGroupBusinessProduct({
+          groupId: selectedGroup.id,
+          ownerId: userId,
+          title: prodTitle,
+          priceInr: Number(prodPrice || 0),
+          description: prodDesc,
+          contactMode: prodContactMode,
+          sellerContact,
+          externalBuyUrl: prodContactMode === 'external' ? prodUrl : '',
+          photoFile: prodPhotoFile,
+          existingPhotoPath: prodExistingPhotoPath,
+          sortOrder,
+        });
+      }
       resetProductForm();
       setNotice(editingProductId ? 'Updated storefront product.' : 'Added product to Business Storefront.');
       await loadDetails(selectedGroup.id, true, true);
@@ -2801,7 +2884,7 @@ export function GroupsModal({
                                 if (productFormOpen) {
                                   resetProductForm();
                                 } else {
-                                  setProductFormOpen(true);
+                                  openNewProductForm();
                                 }
                               }}
                             >
@@ -2881,13 +2964,84 @@ export function GroupsModal({
                             />
                           </div>
 
-                          <input
-                            type="url"
-                            placeholder="External Website / Affiliate Buy URL (https://...)"
-                            value={prodUrl}
-                            onChange={(e) => setProdUrl(e.target.value)}
-                            required
-                          />
+                          <div className="business-contact-mode-box">
+                            <span className="business-mode-label">Order / Inquiry Method</span>
+                            <div
+                              className="business-mode-tabs"
+                              role="radiogroup"
+                              aria-label="Product order or inquiry mode"
+                            >
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={prodContactMode === 'external'}
+                                className={`share-chip ${prodContactMode === 'external' ? 'active' : ''}`}
+                                onClick={() => setProdContactMode('external')}
+                              >
+                                <Globe size={12} /> External Website / Affiliate Link
+                              </button>
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={prodContactMode === 'whatsapp'}
+                                className={`share-chip ${prodContactMode === 'whatsapp' ? 'active' : ''}`}
+                                onClick={() => setProdContactMode('whatsapp')}
+                              >
+                                <MessageCircle size={12} /> WhatsApp Order
+                              </button>
+                              <button
+                                type="button"
+                                role="radio"
+                                aria-checked={prodContactMode === 'contact'}
+                                className={`share-chip ${prodContactMode === 'contact' ? 'active' : ''}`}
+                                onClick={() => setProdContactMode('contact')}
+                              >
+                                <Phone size={12} /> Contact Us (Phone / Email)
+                              </button>
+                            </div>
+
+                            {prodContactMode === 'external' ? (
+                              <input
+                                type="url"
+                                placeholder="External Website / Affiliate Buy URL (https://...)"
+                                value={prodUrl}
+                                onChange={(e) => setProdUrl(e.target.value)}
+                                required
+                              />
+                            ) : prodContactMode === 'whatsapp' ? (
+                              <div className="auth-phone-row">
+                                <select
+                                  aria-label="WhatsApp country code"
+                                  value={prodWaCountry}
+                                  onChange={(e) => setProdWaCountry(e.target.value)}
+                                >
+                                  {PRODUCT_COUNTRY_CODES.map((c) => (
+                                    <option key={c.code} value={c.code}>
+                                      {c.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="tel"
+                                  inputMode="numeric"
+                                  placeholder="WhatsApp mobile number"
+                                  value={prodWaNumber}
+                                  onChange={(e) =>
+                                    setProdWaNumber(e.target.value.replace(/\D/g, '').slice(0, 15))
+                                  }
+                                  required
+                                />
+                              </div>
+                            ) : (
+                              <input
+                                type="text"
+                                placeholder="Phone number (e.g. +919876543210) or Email address"
+                                value={prodSellerContact}
+                                onChange={(e) => setProdSellerContact(e.target.value)}
+                                required
+                              />
+                            )}
+                          </div>
 
                           <textarea
                             rows={2}
@@ -2926,7 +3080,27 @@ export function GroupsModal({
                         <div className="business-products-grid">
                           {businessProducts.map((prod, idx) => {
                             const photoUrl = prod.photo_path ? productPhotoUrls[prod.photo_path] ?? '' : '';
-                            const urlScan = inspectSuspiciousLinks(prod.external_buy_url);
+                            const priceText = `₹${Number(prod.price_inr ?? 0).toLocaleString('en-IN')}`;
+                            const contactMode: ProductContactMode = prod.contact_mode ?? 'external';
+                            const urlScan =
+                              contactMode === 'external'
+                                ? inspectSuspiciousLinks(prod.external_buy_url)
+                                : { flagged: false, isSuspicious: false, reasons: [] };
+                            const waDigits = (prod.seller_contact || '').replace(/\D/g, '');
+                            const waHref = waDigits
+                              ? `https://wa.me/${waDigits}?text=${encodeURIComponent(
+                                  `Hi! I am interested in "${prod.title}" (${priceText}) listed in ${selectedGroup.name} on Moments365days.`
+                                )}`
+                              : '';
+                            const directContact = (prod.seller_contact || '').trim();
+                            const isContactEmail = directContact.includes('@');
+                            const directContactHref = directContact
+                              ? isContactEmail
+                                ? `mailto:${directContact}?subject=${encodeURIComponent(
+                                    `Interested in "${prod.title}" (${priceText}) — ${selectedGroup.name}`
+                                  )}`
+                                : `tel:${directContact.replace(/[^+\d]/g, '')}`
+                              : '';
                             return (
                               <article className="business-product-card" key={prod.id}>
                                 <div className="business-product-media">
@@ -2937,16 +3111,53 @@ export function GroupsModal({
                                       <ShoppingBag size={24} />
                                     </div>
                                   )}
-                                  <span className="business-price-badge">
-                                    ₹{Number(prod.price_inr ?? 0).toLocaleString('en-IN')}
-                                  </span>
+                                  <span className="business-price-badge">{priceText}</span>
                                 </div>
 
                                 <div className="business-product-body">
                                   <h4>{prod.title}</h4>
                                   {prod.description && <p>{prod.description}</p>}
 
-                                  {urlScan.flagged ? (
+                                  {contactMode === 'whatsapp' ? (
+                                    <div className="business-buy-wrap">
+                                      {waHref ? (
+                                        <a
+                                          href={waHref}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="button business-wa-btn"
+                                        >
+                                          <MessageCircle size={13} /> Order on WhatsApp{' '}
+                                          <ExternalLink size={12} />
+                                        </a>
+                                      ) : (
+                                        <span className="business-risk-caption">
+                                          Seller WhatsApp number missing.
+                                        </span>
+                                      )}
+                                      <span className="business-risk-caption">
+                                        Direct seller WhatsApp — Deal at your own risk
+                                      </span>
+                                    </div>
+                                  ) : contactMode === 'contact' ? (
+                                    <div className="business-buy-wrap">
+                                      {directContact && (
+                                        <div className="business-contact-detail">
+                                          {isContactEmail ? <Mail size={12} /> : <Phone size={12} />}
+                                          <span>{directContact}</span>
+                                        </div>
+                                      )}
+                                      {directContactHref && (
+                                        <a href={directContactHref} className="button business-contact-btn">
+                                          {isContactEmail ? <Mail size={13} /> : <Phone size={13} />} Contact
+                                          Seller
+                                        </a>
+                                      )}
+                                      <span className="business-risk-caption">
+                                        Direct seller contact — Deal at your own risk
+                                      </span>
+                                    </div>
+                                  ) : urlScan.flagged ? (
                                     <div className="suspicious-link-warning" role="alert">
                                       <ShieldAlert size={13} className="suspicious-shield-icon" />
                                       <span>

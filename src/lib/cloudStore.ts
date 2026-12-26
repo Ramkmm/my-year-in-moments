@@ -43,6 +43,7 @@ import {
   type PlanLimitRow,
   type PlanTier,
   type PrivateGroupRow,
+  type ProductContactMode,
   type ProfileRow,
   type Story,
   type YearbookRow,
@@ -862,6 +863,13 @@ export async function fetchProfileAndLimits(userId: string): Promise<{
   }
 
   profile = normalizeProfileRow(profile);
+  if (!profile.phone) {
+    const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+    const authPhone = sessionData.session?.user?.phone ?? null;
+    if (authPhone) {
+      profile = { ...profile, phone: authPhone };
+    }
+  }
 
   const { data: limitsData, error: limitsErr } = await supabase
     .from('plan_limits')
@@ -3461,6 +3469,9 @@ export async function createAffiliatePayoutRequest(
 }
 
 function normalizeBusinessProductRow(raw: Record<string, unknown>): GroupBusinessProductRow {
+  const modeRaw = String(raw.contact_mode ?? 'external').trim().toLowerCase();
+  const contact_mode: ProductContactMode =
+    modeRaw === 'whatsapp' || modeRaw === 'contact' ? modeRaw : 'external';
   return {
     id: String(raw.id ?? ''),
     group_id: String(raw.group_id ?? ''),
@@ -3469,7 +3480,9 @@ function normalizeBusinessProductRow(raw: Record<string, unknown>): GroupBusines
     price_inr: Number(raw.price_inr ?? 0),
     description: typeof raw.description === 'string' ? raw.description : '',
     photo_path: typeof raw.photo_path === 'string' ? raw.photo_path : null,
-    external_buy_url: String(raw.external_buy_url ?? ''),
+    external_buy_url: typeof raw.external_buy_url === 'string' ? raw.external_buy_url : '',
+    contact_mode,
+    seller_contact: typeof raw.seller_contact === 'string' ? raw.seller_contact : '',
     sort_order: Number(raw.sort_order ?? 0),
     created_at: String(raw.created_at ?? ''),
     updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
@@ -3504,18 +3517,24 @@ export async function fetchGroupBusinessProducts(groupId: string): Promise<{
   return { products, signedUrls };
 }
 
-export async function saveGroupBusinessProduct(params: {
+export type BusinessProductInput = {
   id?: string;
   groupId: string;
   ownerId: string;
   title: string;
   priceInr: number;
   description: string;
-  externalBuyUrl: string;
+  contactMode?: ProductContactMode;
+  sellerContact?: string;
+  externalBuyUrl?: string;
   photoFile?: File | null;
   existingPhotoPath?: string | null;
   sortOrder: number;
-}): Promise<GroupBusinessProductRow> {
+};
+
+async function persistGroupBusinessProduct(
+  params: BusinessProductInput
+): Promise<GroupBusinessProductRow> {
   const cleanTitle = params.title.trim();
   if (!cleanTitle) {
     throw new Error('Enter a product title.');
@@ -3524,15 +3543,40 @@ export async function saveGroupBusinessProduct(params: {
   if (!Number.isFinite(cleanPrice) || cleanPrice < 0) {
     throw new Error('Enter a valid price in ₹ (0 or more).');
   }
-  const rawUrl = params.externalBuyUrl.trim();
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(rawUrl);
-  } catch {
-    throw new Error('Enter a valid External Website / Affiliate Buy URL starting with https://');
-  }
-  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-    throw new Error('External Buy URL must start with https:// or http://');
+
+  const contactMode: ProductContactMode =
+    params.contactMode === 'whatsapp' || params.contactMode === 'contact'
+      ? params.contactMode
+      : 'external';
+  const rawUrl = (params.externalBuyUrl ?? '').trim();
+  const rawContact = (params.sellerContact ?? '').trim();
+
+  if (contactMode === 'external') {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl);
+    } catch {
+      throw new Error('Enter a valid External Website / Affiliate Buy URL starting with https://');
+    }
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      throw new Error('External Buy URL must start with https:// or http://');
+    }
+  } else if (contactMode === 'whatsapp') {
+    const digits = rawContact.replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 15) {
+      throw new Error('Enter a valid WhatsApp mobile number with country code.');
+    }
+  } else {
+    if (!rawContact) {
+      throw new Error('Enter a seller phone number or email address for inquiries.');
+    }
+    if (rawContact.includes('@')) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawContact)) {
+        throw new Error('Enter a valid seller email address.');
+      }
+    } else if (rawContact.replace(/\D/g, '').length < 6) {
+      throw new Error('Enter a valid seller phone number (or email address).');
+    }
   }
 
   const supabase = requireSupabase();
@@ -3567,17 +3611,21 @@ export async function saveGroupBusinessProduct(params: {
     }
   }
 
+  const fields = {
+    title: cleanTitle,
+    price_inr: cleanPrice,
+    description: params.description.trim(),
+    photo_path: nextPhotoPath,
+    external_buy_url: contactMode === 'external' ? rawUrl : '',
+    contact_mode: contactMode,
+    seller_contact: contactMode === 'external' ? '' : rawContact,
+    sort_order: params.sortOrder,
+  };
+
   if (params.id) {
     const { data, error } = await supabase
       .from('group_business_products')
-      .update({
-        title: cleanTitle,
-        price_inr: cleanPrice,
-        description: params.description.trim(),
-        photo_path: nextPhotoPath,
-        external_buy_url: rawUrl,
-        sort_order: params.sortOrder,
-      })
+      .update(fields)
       .eq('id', params.id)
       .eq('group_id', params.groupId)
       .select('*')
@@ -3591,18 +3639,31 @@ export async function saveGroupBusinessProduct(params: {
     .insert({
       group_id: params.groupId,
       owner_id: params.ownerId,
-      title: cleanTitle,
-      price_inr: cleanPrice,
-      description: params.description.trim(),
-      photo_path: nextPhotoPath,
-      external_buy_url: rawUrl,
-      sort_order: params.sortOrder,
+      ...fields,
     })
     .select('*')
     .single<Record<string, unknown>>();
 
   if (error || !data) throw new Error(formatCloudError(error, 'group'));
   return normalizeBusinessProductRow(data);
+}
+
+export async function createGroupBusinessProduct(
+  params: Omit<BusinessProductInput, 'id'>
+): Promise<GroupBusinessProductRow> {
+  return persistGroupBusinessProduct(params);
+}
+
+export async function updateGroupBusinessProduct(
+  params: BusinessProductInput & { id: string }
+): Promise<GroupBusinessProductRow> {
+  return persistGroupBusinessProduct(params);
+}
+
+export async function saveGroupBusinessProduct(
+  params: BusinessProductInput
+): Promise<GroupBusinessProductRow> {
+  return persistGroupBusinessProduct(params);
 }
 
 export async function reorderGroupBusinessProducts(

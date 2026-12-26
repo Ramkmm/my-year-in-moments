@@ -850,6 +850,16 @@ html,body,main{overflow-x:clip;max-width:100%}
 .business-product-body p{margin:0;font-size:12px;line-height:1.5;color:#3d3447;overflow-wrap:anywhere}
 .business-buy-wrap{display:flex;flex-direction:column;gap:4px;margin-top:auto;padding-top:4px}
 .business-buy-btn{width:100%;justify-content:center;padding:9px 10px;border-radius:8px;font-size:11px;text-decoration:none}
+.business-wa-btn{width:100%;justify-content:center;padding:9px 10px;border-radius:8px;font-size:11px;text-decoration:none;background:#16a34a;color:#fff;font-weight:700}
+.business-wa-btn:hover{background:#15803d}
+.business-contact-btn{width:100%;justify-content:center;padding:9px 10px;border-radius:8px;font-size:11px;text-decoration:none;background:#4f2d87;color:#fff;font-weight:700}
+.business-contact-btn:hover{background:#3b1f69}
+.business-contact-detail{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 8px;border-radius:6px;background:#f4effa;border:1px solid #d5cae3;color:#2b1f3d;font-size:11px;font-weight:600;word-break:break-all}
+.business-contact-mode-box{display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid #dfd6ec;border-radius:8px;background:#faf8fc}
+.business-mode-label{font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#5a4d6b}
+.business-mode-tabs{display:flex;flex-wrap:wrap;gap:6px}
+.business-mode-tabs .share-chip.active{background:#211c25;color:#f6f1ea;border-color:#211c25}
+.business-contact-mode-box select,.business-contact-mode-box input{border:1px solid #cfc4da;border-radius:6px;padding:8px 10px;background:#fff;font-size:12px;color:#16111f}
 .business-risk-caption{font-size:10px;color:#786a85;text-align:center}
 .business-owner-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding-top:6px;border-top:1px solid #ece5f3}
 
