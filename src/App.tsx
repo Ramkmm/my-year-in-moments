@@ -379,6 +379,7 @@ function MainApp({
   const [profileOpen, setProfileOpen] = useState<boolean>(false);
   const [profileInitialSection, setProfileInitialSection] = useState<'profile' | 'referrals'>('profile');
   const [plansOpen, setPlansOpen] = useState<boolean>(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
   const [demoTourOpen, setDemoTourOpen] = useState<boolean>(false);
   const [avatarSignedUrl, setAvatarSignedUrl] = useState<string>('');
   const [newYearbookOpen, setNewYearbookOpen] = useState<boolean>(false);
@@ -1397,13 +1398,145 @@ function MainApp({
           <button
             className="nav-mobile"
             type="button"
-            onClick={() => document.getElementById('moments')?.scrollIntoView({ behavior: 'smooth' })}
-            aria-label="Jump to moments"
+            aria-expanded={mobileMenuOpen}
+            aria-controls="mobile-nav-drawer"
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
           >
-            <Menu size={19} />
+            {mobileMenuOpen ? <X size={19} /> : <Menu size={19} />}
           </button>
         </div>
       </nav>
+
+      {mobileMenuOpen && (
+        <div id="mobile-nav-drawer" className="mobile-drawer page-pad" role="navigation" aria-label="Mobile menu">
+          <div className="mobile-drawer-links">
+            <a
+              href="#moments"
+              onClick={() => setMobileMenuOpen(false)}
+            >
+              The moments
+            </a>
+            <a
+              href="#story"
+              onClick={() => setMobileMenuOpen(false)}
+            >
+              Your story
+            </a>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setDemoTourOpen(true);
+              }}
+            >
+              <Play size={13} /> Watch demo
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                openEditor(false);
+              }}
+            >
+              <Pencil size={13} /> Edit story
+            </button>
+            <button
+              type="button"
+              className="mobile-drawer-upgrade"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setPlansOpen(true);
+              }}
+            >
+              <Cloud size={13} />{' '}
+              {profile && activePlanLimit
+                ? `Upgrade / Plans (${profile.plan.toUpperCase()})`
+                : 'Upgrade / Plans'}
+            </button>
+            {isSupabaseConfigured && authUser ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setGroupsOpen(true);
+                  }}
+                >
+                  <Users size={13} /> Private Groups
+                  {hasUnreadGroups && <span className="unread-green-dot" aria-hidden="true" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setProfileInitialSection('referrals');
+                    setProfileOpen(true);
+                  }}
+                >
+                  <Gift size={13} /> Refer &amp; Earn 50%
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setProfileInitialSection('profile');
+                    setProfileOpen(true);
+                  }}
+                >
+                  <UserIcon size={13} /> Profile &amp; Security
+                </button>
+                {profile?.pin_lock_enabled && profile?.security_pin_hash && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      try {
+                        window.sessionStorage.removeItem(`m365_pin_unlocked:${authUser.id}`);
+                      } catch {
+                        /* ignore */
+                      }
+                      setPinUnlockedUserId('');
+                    }}
+                  >
+                    <Lock size={13} /> Lock Vault
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void handleSignOut();
+                  }}
+                >
+                  <LogOut size={13} /> Log out
+                </button>
+              </>
+            ) : isSupabaseConfigured && authReady ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setAuthModalMode('login');
+                  }}
+                >
+                  <LogIn size={13} /> Log in
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setAuthModalMode('signup');
+                  }}
+                >
+                  <UserPlus size={13} /> Sign up
+                </button>
+              </>
+            ) : null}
+          </div>
+        </div>
+      )}
 
       {!isSupabaseConfigured && (
         <aside className="status-banner status-banner-warn page-pad" role="status">
@@ -1506,12 +1639,17 @@ function MainApp({
               <Cloud size={13} /> {profile?.display_name || authUser.email}
             </span>
             {profile && activePlanLimit && (
-              <div className="quota-meter" title="Storage used vs plan limit">
+              <button
+                type="button"
+                className="quota-meter quota-meter-btn"
+                title="Open Plans & Storage"
+                onClick={() => setPlansOpen(true)}
+              >
                 <span>
                   {profile.plan.toUpperCase()} · {formatBytes(profile.storage_used_bytes)} /{' '}
                   {formatBytes(activePlanLimit.storage_limit_bytes)}
                 </span>
-                <div className="quota-track">
+                <div className="quota-track" aria-hidden="true">
                   <div
                     className="quota-fill"
                     style={{
@@ -1522,7 +1660,7 @@ function MainApp({
                     }}
                   />
                 </div>
-              </div>
+              </button>
             )}
           </div>
 

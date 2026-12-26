@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   Ban,
   Cake,
   Camera,
@@ -28,6 +30,7 @@ import {
   Send,
   ShieldAlert,
   ShieldCheck,
+  ShoppingBag,
   Smile,
   Sparkles,
   Trash2,
@@ -49,12 +52,14 @@ import {
   createGroupMoment,
   createGroupMomentReply,
   createPrivateGroup,
+  deleteGroupBusinessProduct,
   deleteGroupMoment,
   deleteGroupMomentAttachment,
   deleteGroupMomentReply,
   endGroupMeeting,
   fetchActiveGroupMeetings,
   fetchBlockedGroupUsers,
+  fetchGroupBusinessProducts,
   fetchGroupContentReports,
   fetchGroupDetails,
   fetchGroupMeetingById,
@@ -67,8 +72,10 @@ import {
   regenerateGroupCommonInviteCode,
   removeGroupAvatar,
   removeGroupBanner,
+  reorderGroupBusinessProducts,
   repostGroupMoment,
   reportGroupContent,
+  saveGroupBusinessProduct,
   signStoragePaths,
   unblockGroupUser,
   updateGroupMoment,
@@ -95,6 +102,7 @@ import {
 import {
   DEFAULT_MOMENT_TEXT_STYLE,
   GROUP_CATEGORIES,
+  MAX_BUSINESS_GROUP_PRODUCTS,
   MAX_GROUP_ATTACHMENT_BYTES,
   REPORT_REASON_PRESETS,
   TEXT_STYLE_COLOR_SWATCHES,
@@ -107,6 +115,7 @@ import {
   type AttachmentKind,
   type EventCategory,
   type GroupBlockedUserRow,
+  type GroupBusinessProductRow,
   type GroupContentReportRow,
   type GroupInviteRow,
   type GroupMeetingMode,
@@ -117,6 +126,7 @@ import {
   type GroupMomentWithPhotos,
   type GroupOccasionToday,
   type GroupRealtimeEvent,
+  type GroupType,
   type GroupWithRole,
   type MomentTextStyle,
   type PlanLimitRow,
@@ -457,7 +467,24 @@ export function GroupsModal({
   const [groupName, setGroupName] = useState('');
   const [groupDesc, setGroupDesc] = useState('');
   const [groupCategory, setGroupCategory] = useState<EventCategory>('personal');
+  const [groupType, setGroupType] = useState<GroupType>('social');
   const [creating, setCreating] = useState(false);
+
+  // Business Storefront catalog state
+  const [businessProducts, setBusinessProducts] = useState<GroupBusinessProductRow[]>([]);
+  const [productPhotoUrls, setProductPhotoUrls] = useState<Record<string, string>>({});
+  const [productFormOpen, setProductFormOpen] = useState(false);
+  const [editingProductId, setEditingProductId] = useState('');
+  const [prodTitle, setProdTitle] = useState('');
+  const [prodPrice, setProdPrice] = useState('');
+  const [prodDesc, setProdDesc] = useState('');
+  const [prodUrl, setProdUrl] = useState('');
+  const [prodPhotoFile, setProdPhotoFile] = useState<File | null>(null);
+  const [prodPhotoPreview, setProdPhotoPreview] = useState('');
+  const [prodExistingPhotoPath, setProdExistingPhotoPath] = useState<string | null>(null);
+  const [savingProduct, setSavingProduct] = useState(false);
+  const [deletingProductId, setDeletingProductId] = useState('');
+  const [reorderingProducts, setReorderingProducts] = useState(false);
 
   // Group profile photo & banner upload state
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
@@ -687,13 +714,17 @@ export function GroupsModal({
     }
     if (!silent) setDetailsLoading(true);
     try {
-      const [detailsRes, membersRes, blockedRes, reportsRes, meetingsRes] = await Promise.allSettled([
-        fetchGroupDetails(groupId),
-        fetchGroupMembers(groupId),
-        ownerFlag ? fetchBlockedGroupUsers(groupId) : Promise.resolve([] as GroupBlockedUserRow[]),
-        ownerFlag ? fetchGroupContentReports(groupId) : Promise.resolve([] as GroupContentReportRow[]),
-        fetchActiveGroupMeetings(groupId),
-      ]);
+      const [detailsRes, membersRes, blockedRes, reportsRes, meetingsRes, productsRes] =
+        await Promise.allSettled([
+          fetchGroupDetails(groupId),
+          fetchGroupMembers(groupId),
+          ownerFlag ? fetchBlockedGroupUsers(groupId) : Promise.resolve([] as GroupBlockedUserRow[]),
+          ownerFlag
+            ? fetchGroupContentReports(groupId)
+            : Promise.resolve([] as GroupContentReportRow[]),
+          fetchActiveGroupMeetings(groupId),
+          fetchGroupBusinessProducts(groupId),
+        ]);
 
       if (detailsRes.status === 'fulfilled') {
         setGroupMoments(detailsRes.value.moments);
@@ -749,6 +780,14 @@ export function GroupsModal({
       } else if (!silent) {
         setActiveMeetings([]);
       }
+
+      if (productsRes.status === 'fulfilled') {
+        setBusinessProducts(productsRes.value.products);
+        setProductPhotoUrls(productsRes.value.signedUrls);
+      } else if (!silent) {
+        setBusinessProducts([]);
+        setProductPhotoUrls({});
+      }
     } finally {
       if (!silent) setDetailsLoading(false);
     }
@@ -782,6 +821,8 @@ export function GroupsModal({
       setSelectedMeetingMemberIds([]);
       setComposerToolTab('');
       setReplyToolState(null);
+      setProductFormOpen(false);
+      setEditingProductId('');
     }
   }, [selectedGroupId]);
 
@@ -956,6 +997,13 @@ export function GroupsModal({
       return;
     }
 
+    if (groupType === 'business' && profile.plan !== 'prime') {
+      setError(
+        `Business Storefront Groups require a Prime plan (₹${primeYearlyPriceInr}/yr). Upgrade to Prime to open a storefront group.`
+      );
+      return;
+    }
+
     if (!groupName.trim()) {
       setError('Enter a name for your private group.');
       return;
@@ -966,10 +1014,12 @@ export function GroupsModal({
       const created = await createPrivateGroup(userId, {
         name: groupName,
         description: groupDesc,
-        category: groupCategory,
+        category: groupType === 'business' ? 'business' : groupCategory,
+        groupType,
       });
       setGroupName('');
       setGroupDesc('');
+      setGroupType('social');
       setNotice(`Created private group "${created.name}".`);
       setActiveTab('my_groups');
       await loadGroups(created.id);
@@ -977,6 +1027,112 @@ export function GroupsModal({
       setError(formatCloudError(err, 'group'));
     } finally {
       setCreating(false);
+    }
+  };
+
+  const resetProductForm = () => {
+    if (prodPhotoPreview && prodPhotoPreview.startsWith('blob:')) {
+      URL.revokeObjectURL(prodPhotoPreview);
+    }
+    setProductFormOpen(false);
+    setEditingProductId('');
+    setProdTitle('');
+    setProdPrice('');
+    setProdDesc('');
+    setProdUrl('');
+    setProdPhotoFile(null);
+    setProdPhotoPreview('');
+    setProdExistingPhotoPath(null);
+  };
+
+  const startEditProduct = (prod: GroupBusinessProductRow) => {
+    if (prodPhotoPreview && prodPhotoPreview.startsWith('blob:')) {
+      URL.revokeObjectURL(prodPhotoPreview);
+    }
+    setError('');
+    setNotice('');
+    setProductFormOpen(true);
+    setEditingProductId(prod.id);
+    setProdTitle(prod.title);
+    setProdPrice(String(prod.price_inr));
+    setProdDesc(prod.description);
+    setProdUrl(prod.external_buy_url);
+    setProdPhotoFile(null);
+    setProdExistingPhotoPath(prod.photo_path);
+    setProdPhotoPreview(prod.photo_path ? productPhotoUrls[prod.photo_path] ?? '' : '');
+  };
+
+  const handleSaveBusinessProduct = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedGroup || !isSelectedExactOwner) return;
+    setError('');
+    setNotice('');
+    setSavingProduct(true);
+    try {
+      const existing = businessProducts.find((p) => p.id === editingProductId);
+      const sortOrder = existing ? existing.sort_order : businessProducts.length;
+      await saveGroupBusinessProduct({
+        id: editingProductId || undefined,
+        groupId: selectedGroup.id,
+        ownerId: userId,
+        title: prodTitle,
+        priceInr: Number(prodPrice || 0),
+        description: prodDesc,
+        externalBuyUrl: prodUrl,
+        photoFile: prodPhotoFile,
+        existingPhotoPath: prodExistingPhotoPath,
+        sortOrder,
+      });
+      resetProductForm();
+      setNotice(editingProductId ? 'Updated storefront product.' : 'Added product to Business Storefront.');
+      await loadDetails(selectedGroup.id, true, true);
+      onStorageChanged?.();
+    } catch (err) {
+      setError(formatCloudError(err, 'upload'));
+    } finally {
+      setSavingProduct(false);
+    }
+  };
+
+  const handleMoveBusinessProduct = async (index: number, delta: -1 | 1) => {
+    if (!selectedGroup || !isSelectedExactOwner || reorderingProducts) return;
+    const targetIdx = index + delta;
+    if (targetIdx < 0 || targetIdx >= businessProducts.length) return;
+    const nextOrder = [...businessProducts];
+    const [moved] = nextOrder.splice(index, 1);
+    nextOrder.splice(targetIdx, 0, moved);
+    setBusinessProducts(nextOrder);
+    setReorderingProducts(true);
+    try {
+      await reorderGroupBusinessProducts(
+        selectedGroup.id,
+        nextOrder.map((p) => p.id)
+      );
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+      await loadDetails(selectedGroup.id, true, true);
+    } finally {
+      setReorderingProducts(false);
+    }
+  };
+
+  const handleDeleteBusinessProduct = async (prod: GroupBusinessProductRow) => {
+    if (!selectedGroup || !isSelectedExactOwner) return;
+    setError('');
+    setNotice('');
+    setDeletingProductId(prod.id);
+    try {
+      await deleteGroupBusinessProduct(prod);
+      if (editingProductId === prod.id) {
+        resetProductForm();
+      }
+      setNotice(`Removed "${prod.title}" from storefront.`);
+      await loadDetails(selectedGroup.id, true, true);
+      onStorageChanged?.();
+    } catch (err) {
+      setError(formatCloudError(err, 'group'));
+    } finally {
+      setDeletingProductId('');
     }
   };
 
@@ -1940,9 +2096,51 @@ export function GroupsModal({
                 </div>
               )}
               <form className="group-form" onSubmit={(e) => void handleCreateGroup(e)}>
+                <div className="group-type-selector" role="radiogroup" aria-label="Group type">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={groupType === 'social'}
+                    className={`share-chip ${groupType === 'social' ? 'active' : ''}`}
+                    onClick={() => {
+                      setGroupType('social');
+                      if (groupCategory === 'business') setGroupCategory('personal');
+                    }}
+                  >
+                    <Users size={12} /> Social Circle
+                  </button>
+                  {profile.plan === 'prime' ? (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={groupType === 'business'}
+                      className={`share-chip ${groupType === 'business' ? 'active' : ''}`}
+                      onClick={() => {
+                        setGroupType('business');
+                        setGroupCategory('business');
+                      }}
+                    >
+                      <ShoppingBag size={12} /> Business Storefront Group (PRIME)
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="prime-lock-badge"
+                      onClick={() => onOpenPlans?.()}
+                      title={`Upgrade to Prime (₹${primeYearlyPriceInr}/yr) to create Business Storefront Groups`}
+                    >
+                      <ShoppingBag size={12} /> Business Group <Crown size={11} /> PRIME
+                    </button>
+                  )}
+                </div>
+
                 <input
                   type="text"
-                  placeholder="Group name (e.g. Family Reunion or Class of 2018)"
+                  placeholder={
+                    groupType === 'business'
+                      ? 'Storefront / Brand name (e.g. Studio Crafts Store)'
+                      : 'Group name (e.g. Family Reunion or Class of 2018)'
+                  }
                   value={groupName}
                   onChange={(e) => setGroupName(e.target.value)}
                 />
@@ -1952,19 +2150,31 @@ export function GroupsModal({
                   value={groupDesc}
                   onChange={(e) => setGroupDesc(e.target.value)}
                 />
-                <select
-                  aria-label="Group category"
-                  value={groupCategory}
-                  onChange={(e) => setGroupCategory(e.target.value as EventCategory)}
-                >
-                  {GROUP_CATEGORIES.map((cat) => (
-                    <option key={cat.value} value={cat.value}>
-                      {cat.label}
-                    </option>
-                  ))}
-                </select>
+                {groupType === 'social' ? (
+                  <select
+                    aria-label="Group category"
+                    value={groupCategory}
+                    onChange={(e) => setGroupCategory(e.target.value as EventCategory)}
+                  >
+                    {GROUP_CATEGORIES.map((cat) => (
+                      <option key={cat.value} value={cat.value}>
+                        {cat.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div className="business-group-hint">
+                    Category: <strong>BUSINESS STOREFRONT</strong> · Showcase up to 15 products with
+                    photos, ₹ prices &amp; external Buy links.
+                  </div>
+                )}
                 <button type="submit" className="button button-dark" disabled={creating}>
-                  <Plus size={14} /> {creating ? 'Creating...' : 'Create group'}
+                  <Plus size={14} />{' '}
+                  {creating
+                    ? 'Creating...'
+                    : groupType === 'business'
+                      ? 'Create Business Group'
+                      : 'Create group'}
                 </button>
               </form>
             </div>
@@ -2545,6 +2755,268 @@ export function GroupsModal({
                       );
                     })()}
                   </div>
+
+                  {(selectedGroup.group_type === 'business' ||
+                    selectedGroup.category === 'business') && (
+                    <section className="business-storefront-panel" aria-label="Business Storefront Catalog">
+                      <div className="business-safety-banner" role="note">
+                        <div className="business-safety-item">
+                          <ShieldAlert size={16} />
+                          <p>
+                            <strong>Buyer Caution:</strong> External website and affiliate Buy links are
+                            posted by the group seller. Verify product details before paying—all purchases
+                            on external sites are strictly at the buyer&apos;s own risk.
+                          </p>
+                        </div>
+                        <div className="business-safety-item is-strict">
+                          <Ban size={15} />
+                          <p>
+                            <strong>Strict Safety Policy:</strong> Selling or promoting harmful, illegal,
+                            counterfeit, adult, or dangerous items is strictly prohibited. Violations result
+                            in immediate permanent account ban.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="business-store-head">
+                        <div>
+                          <div className="groups-section-title" style={{ marginBottom: 2 }}>
+                            <ShoppingBag size={12} style={{ display: 'inline', verticalAlign: 'middle' }} />{' '}
+                            Business Storefront Catalog
+                          </div>
+                          <span className="business-count-pill">
+                            {businessProducts.length} / {MAX_BUSINESS_GROUP_PRODUCTS} products
+                          </span>
+                        </div>
+                        {isSelectedExactOwner && (
+                          businessProducts.length >= MAX_BUSINESS_GROUP_PRODUCTS && !editingProductId ? (
+                            <span className="business-limit-badge">
+                              {MAX_BUSINESS_GROUP_PRODUCTS} / {MAX_BUSINESS_GROUP_PRODUCTS} product limit reached
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="button button-dark"
+                              onClick={() => {
+                                if (productFormOpen) {
+                                  resetProductForm();
+                                } else {
+                                  setProductFormOpen(true);
+                                }
+                              }}
+                            >
+                              <Plus size={13} /> {productFormOpen ? 'Close Product Form' : 'Add Product'}
+                            </button>
+                          )
+                        )}
+                      </div>
+
+                      {isSelectedExactOwner && productFormOpen && (
+                        <form
+                          className="business-product-form"
+                          onSubmit={(e) => void handleSaveBusinessProduct(e)}
+                        >
+                          <div className="business-form-photo-row">
+                            <div className="business-form-thumb">
+                              {prodPhotoPreview ? (
+                                <img src={prodPhotoPreview} alt="Product preview" />
+                              ) : (
+                                <ShoppingBag size={22} />
+                              )}
+                            </div>
+                            <div className="business-form-photo-actions">
+                              <label className="upload-button">
+                                <Upload size={12} />{' '}
+                                {prodPhotoPreview ? 'Change product photo' : 'Upload product photo'}
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  onChange={(e) => {
+                                    const file = e.currentTarget.files?.[0] ?? null;
+                                    e.currentTarget.value = '';
+                                    if (!file) return;
+                                    if (prodPhotoPreview && prodPhotoPreview.startsWith('blob:')) {
+                                      URL.revokeObjectURL(prodPhotoPreview);
+                                    }
+                                    setProdPhotoFile(file);
+                                    setProdPhotoPreview(URL.createObjectURL(file));
+                                  }}
+                                />
+                              </label>
+                              {(prodPhotoPreview || prodExistingPhotoPath) && (
+                                <button
+                                  type="button"
+                                  className="remove-photo"
+                                  onClick={() => {
+                                    if (prodPhotoPreview && prodPhotoPreview.startsWith('blob:')) {
+                                      URL.revokeObjectURL(prodPhotoPreview);
+                                    }
+                                    setProdPhotoFile(null);
+                                    setProdPhotoPreview('');
+                                    setProdExistingPhotoPath(null);
+                                  }}
+                                >
+                                  <Trash2 size={11} /> Remove photo
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="group-moment-row">
+                            <input
+                              type="text"
+                              placeholder="Product Title (e.g. Handcrafted Silk Saree)"
+                              value={prodTitle}
+                              onChange={(e) => setProdTitle(e.target.value)}
+                              required
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              step="0.01"
+                              placeholder="Price in ₹ (e.g. 1499)"
+                              value={prodPrice}
+                              onChange={(e) => setProdPrice(e.target.value)}
+                              required
+                            />
+                          </div>
+
+                          <input
+                            type="url"
+                            placeholder="External Website / Affiliate Buy URL (https://...)"
+                            value={prodUrl}
+                            onChange={(e) => setProdUrl(e.target.value)}
+                            required
+                          />
+
+                          <textarea
+                            rows={2}
+                            placeholder="Product description, specifications, delivery notes..."
+                            value={prodDesc}
+                            onChange={(e) => setProdDesc(e.target.value)}
+                          />
+
+                          <div className="security-card-actions">
+                            <button
+                              type="submit"
+                              className="button button-dark"
+                              disabled={savingProduct}
+                            >
+                              <Check size={13} />{' '}
+                              {savingProduct
+                                ? 'Saving product...'
+                                : editingProductId
+                                  ? 'Update Product'
+                                  : 'Save Product'}
+                            </button>
+                            <button type="button" className="remove-photo" onClick={resetProductForm}>
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {businessProducts.length === 0 ? (
+                        <p className="groups-muted">
+                          {isSelectedExactOwner
+                            ? 'No products listed yet. Click "Add Product" to showcase up to 15 items.'
+                            : 'The group seller has not listed any storefront products yet.'}
+                        </p>
+                      ) : (
+                        <div className="business-products-grid">
+                          {businessProducts.map((prod, idx) => {
+                            const photoUrl = prod.photo_path ? productPhotoUrls[prod.photo_path] ?? '' : '';
+                            const urlScan = inspectSuspiciousLinks(prod.external_buy_url);
+                            return (
+                              <article className="business-product-card" key={prod.id}>
+                                <div className="business-product-media">
+                                  {photoUrl ? (
+                                    <img src={photoUrl} alt={prod.title} loading="lazy" />
+                                  ) : (
+                                    <div className="business-product-placeholder">
+                                      <ShoppingBag size={24} />
+                                    </div>
+                                  )}
+                                  <span className="business-price-badge">
+                                    ₹{Number(prod.price_inr ?? 0).toLocaleString('en-IN')}
+                                  </span>
+                                </div>
+
+                                <div className="business-product-body">
+                                  <h4>{prod.title}</h4>
+                                  {prod.description && <p>{prod.description}</p>}
+
+                                  {urlScan.flagged ? (
+                                    <div className="suspicious-link-warning" role="alert">
+                                      <ShieldAlert size={13} className="suspicious-shield-icon" />
+                                      <span>
+                                        External buy link flagged as suspicious and disabled for safety.
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <div className="business-buy-wrap">
+                                      <a
+                                        href={prod.external_buy_url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="button button-dark business-buy-btn"
+                                      >
+                                        Buy Now (External Site) <ExternalLink size={13} />
+                                      </a>
+                                      <span className="business-risk-caption">
+                                        External site — Buy at your own risk
+                                      </span>
+                                    </div>
+                                  )}
+
+                                  {isSelectedExactOwner && (
+                                    <div className="business-owner-actions">
+                                      <button
+                                        type="button"
+                                        className="remove-photo"
+                                        disabled={idx === 0 || reorderingProducts}
+                                        aria-label={`Move ${prod.title} up`}
+                                        onClick={() => void handleMoveBusinessProduct(idx, -1)}
+                                      >
+                                        <ArrowUp size={12} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="remove-photo"
+                                        disabled={
+                                          idx === businessProducts.length - 1 || reorderingProducts
+                                        }
+                                        aria-label={`Move ${prod.title} down`}
+                                        onClick={() => void handleMoveBusinessProduct(idx, 1)}
+                                      >
+                                        <ArrowDown size={12} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="remove-photo"
+                                        onClick={() => startEditProduct(prod)}
+                                      >
+                                        <Pencil size={11} /> Edit
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="remove-photo danger"
+                                        disabled={deletingProductId === prod.id}
+                                        onClick={() => void handleDeleteBusinessProduct(prod)}
+                                      >
+                                        <Trash2 size={11} />{' '}
+                                        {deletingProductId === prod.id ? '...' : 'Delete'}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              </article>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
+                  )}
 
                   {selectedGroupOccasions.length > 0 && (
                     <div className="group-celebrations-card" role="region" aria-label="Today's Celebrations">

@@ -11,8 +11,10 @@ export type EventCategory =
   | 'festival'
   | 'classmates'
   | 'alumni'
+  | 'business'
   | 'other';
 export type GroupRole = 'owner' | 'admin' | 'member';
+export type GroupType = 'social' | 'business';
 
 export const EVENT_CATEGORIES: { value: EventCategory; label: string }[] = [
   { value: 'personal', label: 'Personal' },
@@ -25,6 +27,7 @@ export const EVENT_CATEGORIES: { value: EventCategory; label: string }[] = [
   { value: 'festival', label: 'Festival' },
   { value: 'classmates', label: 'Classmates' },
   { value: 'alumni', label: 'Alumni' },
+  { value: 'business', label: 'Business' },
   { value: 'other', label: 'Other' },
 ];
 
@@ -157,6 +160,22 @@ export interface AffiliateSummary {
   referrals: AffiliateReferralRow[];
 }
 
+export type PayoutStatus = 'pending' | 'approved' | 'paid' | 'rejected';
+
+export interface AffiliatePayoutRequestRow {
+  id: string;
+  user_id: string;
+  amount_inr: number;
+  payout_method: 'upi' | 'bank';
+  upi_id: string | null;
+  bank_account_number: string | null;
+  bank_ifsc: string | null;
+  account_holder_name?: string | null;
+  status: PayoutStatus;
+  created_at: string;
+  processed_at?: string | null;
+}
+
 export interface SubscriptionRow {
   id: string;
   user_id: string;
@@ -226,10 +245,27 @@ export interface PrivateGroupRow {
   name: string;
   description: string | null;
   category: EventCategory;
+  group_type?: GroupType | null;
   avatar_path: string | null;
   banner_path?: string | null;
   common_invite_code?: string | null;
   created_at: string;
+}
+
+export const MAX_BUSINESS_GROUP_PRODUCTS = 15;
+
+export interface GroupBusinessProductRow {
+  id: string;
+  group_id: string;
+  owner_id: string;
+  title: string;
+  price_inr: number;
+  description: string;
+  photo_path: string | null;
+  external_buy_url: string;
+  sort_order: number;
+  created_at: string;
+  updated_at?: string;
 }
 
 export type GroupMeetingMode = 'voice' | 'video';
@@ -607,6 +643,7 @@ export function normalizeEventCategory(raw?: string | null): EventCategory {
   if (lower.includes('fest') || lower.includes('holiday')) return 'festival';
   if (lower.includes('classmate') || lower.includes('school') || lower.includes('college')) return 'classmates';
   if (lower.includes('alumni') || lower.includes('reunion')) return 'alumni';
+  if (lower.includes('busi') || lower.includes('store') || lower.includes('shop')) return 'business';
   if (lower.includes('other') || lower.includes('creative')) return 'other';
   return 'personal';
 }

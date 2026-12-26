@@ -15,9 +15,12 @@ import {
   Trash2,
   Upload,
   User,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
+  createAffiliatePayoutRequest,
+  fetchAffiliatePayoutRequests,
   fetchAffiliateSummary,
   formatCloudError,
   hashSecurityPin,
@@ -29,6 +32,7 @@ import {
 import { requireSupabase } from '../lib/supabase';
 import {
   formatBytes,
+  type AffiliatePayoutRequestRow,
   type AffiliateSummary,
   type OtherOccasion,
   type PlanLimitRow,
@@ -75,8 +79,19 @@ export function ProfileModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [affiliateSummary, setAffiliateSummary] = useState<AffiliateSummary | null>(null);
+  const [payoutRequests, setPayoutRequests] = useState<AffiliatePayoutRequestRow[]>([]);
   const [affiliateLoading, setAffiliateLoading] = useState(true);
   const [copiedReferral, setCopiedReferral] = useState(false);
+  const [payoutOpen, setPayoutOpen] = useState(false);
+  const [payoutMethod, setPayoutMethod] = useState<'upi' | 'bank'>('upi');
+  const [payoutUpi, setPayoutUpi] = useState('');
+  const [payoutBankAcc, setPayoutBankAcc] = useState('');
+  const [payoutIfsc, setPayoutIfsc] = useState('');
+  const [payoutHolder, setPayoutHolder] = useState('');
+  const [payoutAmount, setPayoutAmount] = useState('');
+  const [submittingPayout, setSubmittingPayout] = useState(false);
+  const [payoutError, setPayoutError] = useState('');
+  const [payoutNotice, setPayoutNotice] = useState('');
   const referralSectionRef = useRef<HTMLElement | null>(null);
 
   // TOTP 2FA state
@@ -279,32 +294,72 @@ export function ProfileModal({
       ? `${window.location.origin}/?ref=${encodeURIComponent(affiliateCode)}`
       : '';
 
-  useEffect(() => {
-    let cancelled = false;
+  const loadAffiliateData = useCallback(async () => {
     setAffiliateLoading(true);
-    fetchAffiliateSummary(profile.id)
-      .then((summary) => {
-        if (!cancelled) setAffiliateSummary(summary);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setAffiliateSummary({
-            totalInvitedSignups: 0,
-            convertedUpgrades: 0,
-            proConversions: 0,
-            primeConversions: 0,
-            totalCommissionInr: 0,
-            referrals: [],
-          });
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setAffiliateLoading(false);
+    try {
+      const [summary, payouts] = await Promise.all([
+        fetchAffiliateSummary(profile.id),
+        fetchAffiliatePayoutRequests(profile.id),
+      ]);
+      setAffiliateSummary(summary);
+      setPayoutRequests(payouts);
+    } catch {
+      setAffiliateSummary({
+        totalInvitedSignups: 0,
+        convertedUpgrades: 0,
+        proConversions: 0,
+        primeConversions: 0,
+        totalCommissionInr: 0,
+        referrals: [],
       });
-    return () => {
-      cancelled = true;
-    };
+      setPayoutRequests([]);
+    } finally {
+      setAffiliateLoading(false);
+    }
   }, [profile.id]);
+
+  useEffect(() => {
+    void loadAffiliateData();
+  }, [loadAffiliateData]);
+
+  const totalEarnedInr = affiliateSummary?.totalCommissionInr ?? 0;
+  const reservedPayoutsInr = payoutRequests
+    .filter((r) => {
+      const st = (r.status || '').toLowerCase();
+      return st === 'pending' || st === 'approved' || st === 'paid';
+    })
+    .reduce((sum, r) => sum + Number(r.amount_inr || 0), 0);
+  const availableBalanceInr = Math.max(0, Math.round((totalEarnedInr - reservedPayoutsInr) * 100) / 100);
+
+  const handleSubmitPayoutRequest = async () => {
+    setPayoutError('');
+    setPayoutNotice('');
+    const amt = Number(payoutAmount || availableBalanceInr);
+    setSubmittingPayout(true);
+    try {
+      await createAffiliatePayoutRequest(profile.id, {
+        amountInr: amt,
+        method: payoutMethod,
+        upiId: payoutUpi,
+        bankAccountNumber: payoutBankAcc,
+        bankIfsc: payoutIfsc,
+        accountHolderName: payoutHolder,
+        availableBalanceInr,
+      });
+      setPayoutOpen(false);
+      setPayoutUpi('');
+      setPayoutBankAcc('');
+      setPayoutIfsc('');
+      setPayoutHolder('');
+      setPayoutAmount('');
+      setPayoutNotice(`Payout request of ${formatInrAmount(amt)} submitted cleanly (Pending review).`);
+      await loadAffiliateData();
+    } catch (err) {
+      setPayoutError(err instanceof Error ? err.message : 'Could not submit payout request.');
+    } finally {
+      setSubmittingPayout(false);
+    }
+  };
 
   useEffect(() => {
     if (initialSection === 'referrals' && referralSectionRef.current) {
@@ -871,10 +926,177 @@ export function ProfileModal({
             <div className="affiliate-stat-card is-highlight">
               <span>50% Commission Earned</span>
               <strong>
-                {affiliateLoading ? '…' : formatInrAmount(affiliateSummary?.totalCommissionInr ?? 0)}
+                {affiliateLoading ? '…' : formatInrAmount(totalEarnedInr)}
               </strong>
             </div>
+            <div className="affiliate-stat-card is-available">
+              <span>Available to Withdraw</span>
+              <strong>{affiliateLoading ? '…' : formatInrAmount(availableBalanceInr)}</strong>
+              <small>Min ₹100 per payout request</small>
+            </div>
           </div>
+
+          <div className="affiliate-payout-bar">
+            <button
+              type="button"
+              className="button button-dark"
+              disabled={affiliateLoading}
+              onClick={() => {
+                setPayoutError('');
+                setPayoutNotice('');
+                setPayoutOpen((v) => !v);
+                if (!payoutAmount && availableBalanceInr >= 100) {
+                  setPayoutAmount(String(availableBalanceInr));
+                }
+              }}
+            >
+              <Wallet size={13} /> {payoutOpen ? 'Close Payout Form' : 'Request Payout'}
+            </button>
+            <span className="groups-muted">
+              {availableBalanceInr < 100
+                ? 'Earn at least ₹100 in available commission to request a UPI or bank transfer.'
+                : 'Withdraw via UPI ID or Bank Account + IFSC.'}
+            </span>
+          </div>
+
+          {payoutNotice && (
+            <p className="editor-info" role="status">
+              {payoutNotice}
+            </p>
+          )}
+          {payoutError && (
+            <p className="editor-error" role="alert">
+              {payoutError}
+            </p>
+          )}
+
+          {payoutOpen && (
+            <div className="payout-request-form" role="region" aria-label="Request affiliate payout">
+              <div className="auth-method-tabs" role="tablist" aria-label="Payout method">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={payoutMethod === 'upi'}
+                  className={payoutMethod === 'upi' ? 'active' : ''}
+                  onClick={() => setPayoutMethod('upi')}
+                >
+                  UPI ID (Instant)
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={payoutMethod === 'bank'}
+                  className={payoutMethod === 'bank' ? 'active' : ''}
+                  onClick={() => setPayoutMethod('bank')}
+                >
+                  Bank Account + IFSC
+                </button>
+              </div>
+
+              <div className="payout-fields-grid">
+                <label>
+                  <span>Amount in ₹ (Min ₹100 · Max {formatInrAmount(availableBalanceInr)})</span>
+                  <input
+                    type="number"
+                    min={100}
+                    step="0.5"
+                    placeholder="e.g. 374.50"
+                    value={payoutAmount}
+                    onChange={(e) => setPayoutAmount(e.target.value)}
+                  />
+                </label>
+
+                {payoutMethod === 'upi' ? (
+                  <label>
+                    <span>UPI ID</span>
+                    <input
+                      type="text"
+                      placeholder="e.g. name@upi"
+                      value={payoutUpi}
+                      onChange={(e) => setPayoutUpi(e.target.value)}
+                    />
+                  </label>
+                ) : (
+                  <>
+                    <label>
+                      <span>Account Holder Name</span>
+                      <input
+                        type="text"
+                        placeholder="Full name as per bank"
+                        value={payoutHolder}
+                        onChange={(e) => setPayoutHolder(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>Bank Account Number</span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        placeholder="Account number"
+                        value={payoutBankAcc}
+                        onChange={(e) => setPayoutBankAcc(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      <span>IFSC Code</span>
+                      <input
+                        type="text"
+                        placeholder="e.g. SBIN0001234"
+                        value={payoutIfsc}
+                        onChange={(e) => setPayoutIfsc(e.target.value.toUpperCase())}
+                      />
+                    </label>
+                  </>
+                )}
+              </div>
+
+              <div className="security-card-actions">
+                <button
+                  type="button"
+                  className="button button-dark"
+                  disabled={submittingPayout || availableBalanceInr < 100}
+                  onClick={() => void handleSubmitPayoutRequest()}
+                >
+                  {submittingPayout ? 'Submitting...' : 'Submit Payout Request'}
+                </button>
+                <button
+                  type="button"
+                  className="remove-photo"
+                  onClick={() => setPayoutOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!affiliateLoading && payoutRequests.length > 0 && (
+            <div className="payout-history-block">
+              <div className="groups-section-title" style={{ marginBottom: 4 }}>
+                Payout History ({payoutRequests.length})
+              </div>
+              <div className="affiliate-referrals-list">
+                {payoutRequests.map((req) => (
+                  <div className="affiliate-referral-row" key={req.id}>
+                    <div>
+                      <strong>{formatInrAmount(req.amount_inr)}</strong>
+                      <span>
+                        {req.payout_method === 'upi'
+                          ? `UPI: ${req.upi_id || '—'}`
+                          : `Bank: ****${(req.bank_account_number || '').slice(-4)} (${req.bank_ifsc || '—'})`}
+                        {req.created_at
+                          ? ` · ${new Date(req.created_at).toLocaleDateString()}`
+                          : ''}
+                      </span>
+                    </div>
+                    <span className={`payout-status-pill is-${req.status}`}>
+                      {req.status.toUpperCase()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {!affiliateLoading && affiliateSummary && affiliateSummary.referrals.length > 0 && (
             <div className="affiliate-referrals-list">

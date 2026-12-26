@@ -1,5 +1,6 @@
 import {
   DEFAULT_MOMENT_TEXT_STYLE,
+  MAX_BUSINESS_GROUP_PRODUCTS,
   MAX_GROUP_ATTACHMENT_BYTES,
   categoryLabel,
   formatBytes,
@@ -9,6 +10,7 @@ import {
   normalizeEventCategory,
   normalizeMomentTextStyle,
   pad2,
+  type AffiliatePayoutRequestRow,
   type AffiliateReferralRow,
   type AffiliateSummary,
   type ChapterAttachment,
@@ -16,6 +18,7 @@ import {
   type CloudYearbookBundle,
   type EventCategory,
   type GroupBlockedUserRow,
+  type GroupBusinessProductRow,
   type GroupContentReportRow,
   type GroupInviteRow,
   type GroupMeetingMode,
@@ -28,6 +31,7 @@ import {
   type GroupMomentWithPhotos,
   type GroupOccasionToday,
   type GroupRole,
+  type GroupType,
   type GroupWithRole,
   type Moment,
   type MomentPhotoRow,
@@ -35,6 +39,7 @@ import {
   type MomentTextStyle,
   type OccasionType,
   type OtherOccasion,
+  type PayoutStatus,
   type PlanLimitRow,
   type PlanTier,
   type PrivateGroupRow,
@@ -1773,9 +1778,20 @@ export async function importLocalStoryToCloud(userId: string, localStory: Story)
 }
 
 const GROUP_SELECT =
+  'id, owner_id, name, description, category, group_type, avatar_path, banner_path, common_invite_code, created_at';
+const GROUP_SELECT_MID =
   'id, owner_id, name, description, category, avatar_path, banner_path, common_invite_code, created_at';
 const GROUP_SELECT_FALLBACK =
   'id, owner_id, name, description, category, avatar_path, banner_path, created_at';
+
+function normalizePrivateGroupRow(g: PrivateGroupRow): PrivateGroupRow {
+  const inferredType: GroupType =
+    g.group_type === 'business' || g.category === 'business' ? 'business' : 'social';
+  return {
+    ...g,
+    group_type: inferredType,
+  };
+}
 
 export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> {
   const supabase = requireSupabase();
@@ -1796,12 +1812,19 @@ export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> 
   if (ownRes.error && isMissingColumnError(ownRes.error)) {
     ownRes = await supabase
       .from('private_groups')
+      .select(GROUP_SELECT_MID)
+      .eq('owner_id', userId)
+      .returns<PrivateGroupRow[]>();
+  }
+  if (ownRes.error && isMissingColumnError(ownRes.error)) {
+    ownRes = await supabase
+      .from('private_groups')
       .select(GROUP_SELECT_FALLBACK)
       .eq('owner_id', userId)
       .returns<PrivateGroupRow[]>();
   }
   if (ownRes.error) throw new Error(formatCloudError(ownRes.error));
-  const ownedGroups = ownRes.data ?? [];
+  const ownedGroups = (ownRes.data ?? []).map(normalizePrivateGroupRow);
 
   const memberGroupIds = memberRows.map((m) => m.group_id);
   let joinedGroups: PrivateGroupRow[] = [];
@@ -1814,16 +1837,23 @@ export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> 
     if (joinRes.error && isMissingColumnError(joinRes.error)) {
       joinRes = await supabase
         .from('private_groups')
+        .select(GROUP_SELECT_MID)
+        .in('id', memberGroupIds)
+        .returns<PrivateGroupRow[]>();
+    }
+    if (joinRes.error && isMissingColumnError(joinRes.error)) {
+      joinRes = await supabase
+        .from('private_groups')
         .select(GROUP_SELECT_FALLBACK)
         .in('id', memberGroupIds)
         .returns<PrivateGroupRow[]>();
     }
     if (joinRes.error) throw new Error(formatCloudError(joinRes.error));
-    joinedGroups = joinRes.data ?? [];
+    joinedGroups = (joinRes.data ?? []).map(normalizePrivateGroupRow);
   }
 
   const byId = new Map<string, GroupWithRole>();
-  for (const g of (ownedGroups ?? []) as PrivateGroupRow[]) {
+  for (const g of ownedGroups) {
     byId.set(g.id, { ...g, role: 'owner' });
   }
   for (const g of joinedGroups) {
@@ -1838,16 +1868,25 @@ export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> 
 
 export async function createPrivateGroup(
   userId: string,
-  params: { name: string; description: string; category: EventCategory }
+  params: {
+    name: string;
+    description: string;
+    category: EventCategory;
+    groupType?: GroupType;
+  }
 ): Promise<PrivateGroupRow> {
   const supabase = requireSupabase();
+  const groupType: GroupType = params.groupType === 'business' ? 'business' : 'social';
+  const effectiveCategory: EventCategory = groupType === 'business' ? 'business' : params.category;
+
   let groupRes = await supabase
     .from('private_groups')
     .insert({
       owner_id: userId,
       name: params.name.trim(),
       description: params.description.trim() || null,
-      category: params.category,
+      category: effectiveCategory,
+      group_type: groupType,
     })
     .select(GROUP_SELECT)
     .single<PrivateGroupRow>();
@@ -1859,7 +1898,20 @@ export async function createPrivateGroup(
         owner_id: userId,
         name: params.name.trim(),
         description: params.description.trim() || null,
-        category: params.category,
+        category: effectiveCategory,
+      })
+      .select(GROUP_SELECT_MID)
+      .single<PrivateGroupRow>();
+  }
+
+  if (groupRes.error && isMissingColumnError(groupRes.error)) {
+    groupRes = await supabase
+      .from('private_groups')
+      .insert({
+        owner_id: userId,
+        name: params.name.trim(),
+        description: params.description.trim() || null,
+        category: effectiveCategory,
       })
       .select(GROUP_SELECT_FALLBACK)
       .single<PrivateGroupRow>();
@@ -1870,7 +1922,7 @@ export async function createPrivateGroup(
   }
 
   // Database trigger on_private_group_created automatically inserts (group_id, owner_id, 'owner') into group_members.
-  return groupRes.data;
+  return normalizePrivateGroupRow(groupRes.data);
 }
 
 export async function regenerateGroupCommonInviteCode(groupId: string): Promise<string> {
@@ -3279,4 +3331,306 @@ export async function fetchGroupOccasionsToday(groupId?: string): Promise<GroupO
       };
     })
     .filter((occ) => Boolean(occ.group_id && occ.user_id));
+}
+
+function normalizePayoutRequestRow(raw: Record<string, unknown>): AffiliatePayoutRequestRow {
+  const statusRaw = String(raw.status ?? 'pending').trim().toLowerCase();
+  const status: PayoutStatus =
+    statusRaw === 'approved' || statusRaw === 'paid' || statusRaw === 'rejected'
+      ? statusRaw
+      : 'pending';
+  const methodRaw = String(raw.payout_method ?? (raw.upi_id ? 'upi' : 'bank')).trim().toLowerCase();
+  return {
+    id: String(raw.id ?? ''),
+    user_id: String(raw.user_id ?? ''),
+    amount_inr: Number(raw.amount_inr ?? 0),
+    payout_method: methodRaw === 'bank' ? 'bank' : 'upi',
+    upi_id: typeof raw.upi_id === 'string' ? raw.upi_id : null,
+    bank_account_number: typeof raw.bank_account_number === 'string' ? raw.bank_account_number : null,
+    bank_ifsc: typeof raw.bank_ifsc === 'string' ? raw.bank_ifsc : null,
+    account_holder_name:
+      typeof raw.account_holder_name === 'string' ? raw.account_holder_name : null,
+    status,
+    created_at: String(raw.created_at ?? ''),
+    processed_at: typeof raw.processed_at === 'string' ? raw.processed_at : null,
+  };
+}
+
+export async function fetchAffiliatePayoutRequests(
+  userId: string
+): Promise<AffiliatePayoutRequestRow[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from('affiliate_payout_requests')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    if (
+      isMissingColumnError(error) ||
+      String(error.message ?? '').toLowerCase().includes('affiliate_payout_requests')
+    ) {
+      return [];
+    }
+    throw new Error(formatCloudError(error));
+  }
+
+  return ((data ?? []) as Record<string, unknown>[]).map(normalizePayoutRequestRow);
+}
+
+export async function createAffiliatePayoutRequest(
+  userId: string,
+  params: {
+    amountInr: number;
+    method: 'upi' | 'bank';
+    upiId?: string;
+    bankAccountNumber?: string;
+    bankIfsc?: string;
+    accountHolderName?: string;
+    availableBalanceInr: number;
+  }
+): Promise<AffiliatePayoutRequestRow> {
+  const amount = Math.round(Number(params.amountInr) * 100) / 100;
+  if (!Number.isFinite(amount) || amount < 100) {
+    throw new Error('Minimum payout request amount is ₹100.');
+  }
+  if (amount > params.availableBalanceInr + 0.001) {
+    throw new Error(
+      `Requested amount exceeds your available balance of ₹${params.availableBalanceInr.toFixed(2)}.`
+    );
+  }
+
+  const upi = (params.upiId ?? '').trim();
+  const bankAcc = (params.bankAccountNumber ?? '').replace(/\s+/g, '').trim();
+  const ifsc = (params.bankIfsc ?? '').trim().toUpperCase();
+  const holder = (params.accountHolderName ?? '').trim();
+
+  if (params.method === 'upi') {
+    if (!/^[^@\s]+@[^@\s]+$/.test(upi)) {
+      throw new Error('Enter a valid UPI ID (for example, name@upi).');
+    }
+  } else {
+    if (bankAcc.length < 6) {
+      throw new Error('Enter a valid bank account number.');
+    }
+    if (ifsc.length < 4) {
+      throw new Error('Enter a valid IFSC code.');
+    }
+  }
+
+  const supabase = requireSupabase();
+  const payload: Record<string, unknown> = {
+    user_id: userId,
+    amount_inr: amount,
+    payout_method: params.method,
+    upi_id: params.method === 'upi' ? upi : null,
+    bank_account_number: params.method === 'bank' ? bankAcc : null,
+    bank_ifsc: params.method === 'bank' ? ifsc : null,
+    account_holder_name: holder || null,
+    status: 'pending',
+  };
+
+  let res = await supabase
+    .from('affiliate_payout_requests')
+    .insert(payload)
+    .select('*')
+    .single<Record<string, unknown>>();
+
+  if (res.error && isMissingColumnError(res.error)) {
+    const minimalPayload = {
+      user_id: userId,
+      amount_inr: amount,
+      payout_method: params.method,
+      upi_id: params.method === 'upi' ? upi : null,
+      bank_account_number: params.method === 'bank' ? bankAcc : null,
+      bank_ifsc: params.method === 'bank' ? ifsc : null,
+      status: 'pending',
+    };
+    res = await supabase
+      .from('affiliate_payout_requests')
+      .insert(minimalPayload)
+      .select('*')
+      .single<Record<string, unknown>>();
+  }
+
+  if (res.error || !res.data) {
+    throw new Error(formatCloudError(res.error));
+  }
+  return normalizePayoutRequestRow(res.data);
+}
+
+function normalizeBusinessProductRow(raw: Record<string, unknown>): GroupBusinessProductRow {
+  return {
+    id: String(raw.id ?? ''),
+    group_id: String(raw.group_id ?? ''),
+    owner_id: String(raw.owner_id ?? ''),
+    title: String(raw.title ?? ''),
+    price_inr: Number(raw.price_inr ?? 0),
+    description: typeof raw.description === 'string' ? raw.description : '',
+    photo_path: typeof raw.photo_path === 'string' ? raw.photo_path : null,
+    external_buy_url: String(raw.external_buy_url ?? ''),
+    sort_order: Number(raw.sort_order ?? 0),
+    created_at: String(raw.created_at ?? ''),
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
+  };
+}
+
+export async function fetchGroupBusinessProducts(groupId: string): Promise<{
+  products: GroupBusinessProductRow[];
+  signedUrls: Record<string, string>;
+}> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from('group_business_products')
+    .select('*')
+    .eq('group_id', groupId)
+    .order('sort_order', { ascending: true })
+    .order('created_at', { ascending: true });
+
+  if (error) {
+    if (
+      isMissingColumnError(error) ||
+      String(error.message ?? '').toLowerCase().includes('group_business_products')
+    ) {
+      return { products: [], signedUrls: {} };
+    }
+    throw new Error(formatCloudError(error, 'group'));
+  }
+
+  const products = ((data ?? []) as Record<string, unknown>[]).map(normalizeBusinessProductRow);
+  const paths = products.map((p) => p.photo_path ?? '').filter(Boolean);
+  const signedUrls = await signStoragePaths(paths).catch(() => ({}));
+  return { products, signedUrls };
+}
+
+export async function saveGroupBusinessProduct(params: {
+  id?: string;
+  groupId: string;
+  ownerId: string;
+  title: string;
+  priceInr: number;
+  description: string;
+  externalBuyUrl: string;
+  photoFile?: File | null;
+  existingPhotoPath?: string | null;
+  sortOrder: number;
+}): Promise<GroupBusinessProductRow> {
+  const cleanTitle = params.title.trim();
+  if (!cleanTitle) {
+    throw new Error('Enter a product title.');
+  }
+  const cleanPrice = Math.round(Number(params.priceInr) * 100) / 100;
+  if (!Number.isFinite(cleanPrice) || cleanPrice < 0) {
+    throw new Error('Enter a valid price in ₹ (0 or more).');
+  }
+  const rawUrl = params.externalBuyUrl.trim();
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    throw new Error('Enter a valid External Website / Affiliate Buy URL starting with https://');
+  }
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    throw new Error('External Buy URL must start with https:// or http://');
+  }
+
+  const supabase = requireSupabase();
+
+  if (!params.id) {
+    const { count } = await supabase
+      .from('group_business_products')
+      .select('id', { count: 'exact', head: true })
+      .eq('group_id', params.groupId);
+    if (typeof count === 'number' && count >= MAX_BUSINESS_GROUP_PRODUCTS) {
+      throw new Error(`Maximum ${MAX_BUSINESS_GROUP_PRODUCTS} products allowed per business group.`);
+    }
+  }
+
+  let nextPhotoPath = params.existingPhotoPath ?? null;
+  if (params.photoFile) {
+    const safeBase =
+      params.photoFile.name
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 64) || 'product';
+    const uploaded = await uploadStorageObject({
+      file: params.photoFile,
+      originalName: params.photoFile.name,
+      legacyStoragePath: `groups/${params.groupId}/products/${crypto.randomUUID().slice(0, 8)}-${safeBase}`,
+      ikFolder: `/moments365days/groups/${params.groupId}/products`,
+      maxDimension: 1200,
+    });
+    nextPhotoPath = uploaded.storagePath;
+    if (params.existingPhotoPath && params.existingPhotoPath !== nextPhotoPath) {
+      await deleteStorageObjectPaths([params.existingPhotoPath]).catch(() => {});
+    }
+  }
+
+  if (params.id) {
+    const { data, error } = await supabase
+      .from('group_business_products')
+      .update({
+        title: cleanTitle,
+        price_inr: cleanPrice,
+        description: params.description.trim(),
+        photo_path: nextPhotoPath,
+        external_buy_url: rawUrl,
+        sort_order: params.sortOrder,
+      })
+      .eq('id', params.id)
+      .eq('group_id', params.groupId)
+      .select('*')
+      .single<Record<string, unknown>>();
+    if (error || !data) throw new Error(formatCloudError(error, 'group'));
+    return normalizeBusinessProductRow(data);
+  }
+
+  const { data, error } = await supabase
+    .from('group_business_products')
+    .insert({
+      group_id: params.groupId,
+      owner_id: params.ownerId,
+      title: cleanTitle,
+      price_inr: cleanPrice,
+      description: params.description.trim(),
+      photo_path: nextPhotoPath,
+      external_buy_url: rawUrl,
+      sort_order: params.sortOrder,
+    })
+    .select('*')
+    .single<Record<string, unknown>>();
+
+  if (error || !data) throw new Error(formatCloudError(error, 'group'));
+  return normalizeBusinessProductRow(data);
+}
+
+export async function reorderGroupBusinessProducts(
+  groupId: string,
+  orderedIds: string[]
+): Promise<void> {
+  const supabase = requireSupabase();
+  for (let idx = 0; idx < orderedIds.length; idx++) {
+    const { error } = await supabase
+      .from('group_business_products')
+      .update({ sort_order: idx })
+      .eq('id', orderedIds[idx])
+      .eq('group_id', groupId);
+    if (error) throw new Error(formatCloudError(error, 'group'));
+  }
+}
+
+export async function deleteGroupBusinessProduct(
+  product: GroupBusinessProductRow
+): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase
+    .from('group_business_products')
+    .delete()
+    .eq('id', product.id)
+    .eq('group_id', product.group_id);
+  if (error) throw new Error(formatCloudError(error, 'group'));
+  if (product.photo_path) {
+    await deleteStorageObjectPaths([product.photo_path]).catch(() => {});
+  }
 }

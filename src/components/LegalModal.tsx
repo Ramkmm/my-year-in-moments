@@ -109,7 +109,25 @@ export function LegalModal({
                 </li>
               </ul>
 
-              <h3>3. Annual INR Subscriptions (Free, Pro &amp; Prime)</h3>
+              <h3>3. Business Private Groups, External Storefronts &amp; Zero-Tolerance Policy</h3>
+              <ul>
+                <li>
+                  <strong>External Purchase Disclaimer:</strong> Prime Business Private Groups allow
+                  sellers to showcase up to 15 products with prices and external website or affiliate Buy
+                  links. Moments365days is not a party to transactions on external sites and does not
+                  process or guarantee third-party product orders. Verify seller and product details
+                  independently before paying—all external purchases are strictly at the buyer&apos;s own
+                  risk.
+                </li>
+                <li>
+                  <strong>Zero-Harmful-Products Policy:</strong> Selling, linking, or promoting harmful,
+                  illegal, counterfeit, adult, or dangerous items in any Business or Social Group is
+                  strictly prohibited and results in immediate permanent account termination and data
+                  removal without refund.
+                </li>
+              </ul>
+
+              <h3>4. Annual INR Subscriptions (Free, Pro &amp; Prime)</h3>
               <ul>
                 <li>
                   <strong>Free (₹0 / year):</strong> Personal journal archive (50 MB quota), up to 5 MB per
@@ -121,8 +139,9 @@ export function LegalModal({
                 </li>
                 <li>
                   <strong>Prime (₹749 / year · regular ₹1,500/yr):</strong> 10 GB storage, up to 50 MB per
-                  file, MP4 video uploads, up to 25 private groups, voice &amp; video group meetings (up to
-                  60 minutes per call), celebration memes/stickers, and AI caption suggestions.
+                  file, MP4 video uploads, up to 25 private groups, Business Private Groups (up to 15
+                  products), voice &amp; video group meetings (up to 60 minutes per call), celebration
+                  memes/stickers, and AI caption suggestions.
                 </li>
                 <li>
                   Paid annual plans are billed in Indian Rupees (INR) via Razorpay and remain active for
@@ -131,15 +150,16 @@ export function LegalModal({
                 </li>
               </ul>
 
-              <h3>4. 50% Affiliate Referral Program</h3>
+              <h3>5. 50% Affiliate Referral Program &amp; Payouts</h3>
               <p>
                 Registered users receive a unique referral link (<code>/?ref=CODE</code>) and earn a 50%
                 commission on eligible paid annual upgrades made by referred signups (₹182.50 per Pro
-                upgrade and ₹374.50 per Prime upgrade). Self-referrals, duplicate fake accounts, spam
-                distribution, and fraudulent chargebacks void referral commissions.
+                upgrade and ₹374.50 per Prime upgrade). Payouts may be requested once your available
+                commission reaches ₹100 via UPI or bank transfer. Self-referrals, duplicate fake
+                accounts, spam distribution, and fraudulent chargebacks void referral commissions.
               </p>
 
-              <h3>5. Intellectual Property</h3>
+              <h3>6. Intellectual Property</h3>
               <p>
                 You retain full ownership of the photos, videos, documents, and stories you upload. By
                 enabling a public share link or posting into a Private Group, you grant Moments365days

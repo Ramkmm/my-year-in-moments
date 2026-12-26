@@ -177,7 +177,7 @@ export function PlansModal({
         animate={{ opacity: 1, y: 0, scale: 1 }}
         exit={{ opacity: 0, y: 18, scale: 0.98 }}
       >
-        <div className="modal-head">
+        <div className="modal-head plans-sticky-head">
           <div>
             <div className="eyebrow">
               <Crown size={12} /> PLANS &amp; STORAGE
@@ -189,7 +189,8 @@ export function PlansModal({
           </button>
         </div>
 
-        {profile ? (
+        <div className="plans-scroll-body">
+          {profile ? (
           <div className="plans-current-strip">
             <div>
               <strong>
@@ -270,6 +271,10 @@ export function PlansModal({
                 label: 'AI caption, story & wish suggestions',
                 enabled: lim.can_use_ai_suggestions,
               },
+              {
+                label: 'Business Storefront Groups (up to 15 products)',
+                enabled: tier === 'prime',
+              },
             ];
 
             return (
@@ -316,6 +321,8 @@ export function PlansModal({
                   <div className="plan-tier-cta">
                     {isCurrent ? (
                       <span className="plan-active-note">Your active annual plan</span>
+                    ) : tier === 'pro' && profile?.plan === 'prime' ? (
+                      <span className="plan-included-note">Included in your Prime plan</span>
                     ) : (
                       <button
                         type="button"
@@ -361,6 +368,7 @@ export function PlansModal({
             </button>
           </div>
         )}
+        </div>
       </motion.div>
     </div>
   );

@@ -311,6 +311,7 @@ export function generateAiSuggestions(params: {
     birthday: { noun: 'birthday celebration', vibe: 'wishes, cake, and another bright year ahead' },
     marriage: { noun: 'wedding celebration', vibe: 'togetherness, joy, and lifelong memories' },
     personal: { noun: 'circle moment', vibe: 'little everyday wins worth keeping close' },
+    business: { noun: 'storefront highlight', vibe: 'new arrivals, trusted craft, and community updates' },
     other: { noun: 'special moment', vibe: 'memories that deserve a permanent spot in the album' },
   };
 
