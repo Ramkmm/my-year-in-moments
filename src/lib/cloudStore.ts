@@ -1812,50 +1812,22 @@ export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> 
   if (memErr) throw new Error(formatCloudError(memErr));
   const memberRows = (memberships ?? []) as GroupMemberRow[];
 
-  let ownRes = await supabase
+  const ownRes = await supabase
     .from('private_groups')
-    .select(GROUP_SELECT)
+    .select('*')
     .eq('owner_id', userId)
     .returns<PrivateGroupRow[]>();
-  if (ownRes.error && isMissingColumnError(ownRes.error)) {
-    ownRes = await supabase
-      .from('private_groups')
-      .select(GROUP_SELECT_MID)
-      .eq('owner_id', userId)
-      .returns<PrivateGroupRow[]>();
-  }
-  if (ownRes.error && isMissingColumnError(ownRes.error)) {
-    ownRes = await supabase
-      .from('private_groups')
-      .select(GROUP_SELECT_FALLBACK)
-      .eq('owner_id', userId)
-      .returns<PrivateGroupRow[]>();
-  }
   if (ownRes.error) throw new Error(formatCloudError(ownRes.error));
   const ownedGroups = (ownRes.data ?? []).map(normalizePrivateGroupRow);
 
   const memberGroupIds = memberRows.map((m) => m.group_id);
   let joinedGroups: PrivateGroupRow[] = [];
   if (memberGroupIds.length > 0) {
-    let joinRes = await supabase
+    const joinRes = await supabase
       .from('private_groups')
-      .select(GROUP_SELECT)
+      .select('*')
       .in('id', memberGroupIds)
       .returns<PrivateGroupRow[]>();
-    if (joinRes.error && isMissingColumnError(joinRes.error)) {
-      joinRes = await supabase
-        .from('private_groups')
-        .select(GROUP_SELECT_MID)
-        .in('id', memberGroupIds)
-        .returns<PrivateGroupRow[]>();
-    }
-    if (joinRes.error && isMissingColumnError(joinRes.error)) {
-      joinRes = await supabase
-        .from('private_groups')
-        .select(GROUP_SELECT_FALLBACK)
-        .in('id', memberGroupIds)
-        .returns<PrivateGroupRow[]>();
-    }
     if (joinRes.error) throw new Error(formatCloudError(joinRes.error));
     joinedGroups = (joinRes.data ?? []).map(normalizePrivateGroupRow);
   }
@@ -1873,6 +1845,8 @@ export async function fetchUserGroups(userId: string): Promise<GroupWithRole[]> 
 
   return Array.from(byId.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
 }
+
+export const fetchMyGroups = fetchUserGroups;
 
 export async function createPrivateGroup(
   userId: string,

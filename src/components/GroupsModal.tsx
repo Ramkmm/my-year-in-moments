@@ -655,6 +655,9 @@ export function GroupsModal({
   const isSelectedExactOwner = Boolean(
     selectedGroup && (selectedGroup.role === 'owner' || selectedGroup.owner_id === userId)
   );
+  const isBusinessGroup = Boolean(
+    selectedGroup && (selectedGroup.group_type === 'business' || selectedGroup.category === 'business')
+  );
 
   const occasionsByGroupId = useMemo(() => {
     const map: Record<string, GroupOccasionToday[]> = {};
@@ -819,6 +822,7 @@ export function GroupsModal({
       } else if (!silent) {
         setBusinessProducts([]);
         setProductPhotoUrls({});
+        setError(formatCloudError(productsRes.reason, 'group'));
       }
     } finally {
       if (!silent) setDetailsLoading(false);
@@ -2839,8 +2843,7 @@ export function GroupsModal({
                     })()}
                   </div>
 
-                  {(selectedGroup.group_type === 'business' ||
-                    selectedGroup.category === 'business') && (
+                  {isBusinessGroup && (
                     <section className="business-storefront-panel" aria-label="Business Storefront Catalog">
                       <div className="business-safety-banner" role="note">
                         <div className="business-safety-item">
@@ -3249,13 +3252,15 @@ export function GroupsModal({
                                 </strong>
                                 <span className="group-celebration-badge">{label}</span>
                               </div>
-                              <button
-                                type="button"
-                                className="share-chip group-wish-btn"
-                                onClick={() => handlePrefillWish(occ)}
-                              >
-                                <Sparkles size={12} /> Post wish
-                              </button>
+                              {(!isBusinessGroup || isSelectedExactOwner) && (
+                                <button
+                                  type="button"
+                                  className="share-chip group-wish-btn"
+                                  onClick={() => handlePrefillWish(occ)}
+                                >
+                                  <Sparkles size={12} /> Post wish
+                                </button>
+                              )}
                             </div>
                           );
                         })}
@@ -3263,7 +3268,11 @@ export function GroupsModal({
                     </div>
                   )}
 
-                  <div className="groups-section-title">Post a moment to {selectedGroup.name}</div>
+                  {(!isBusinessGroup || isSelectedExactOwner) && (
+                    <>
+                  <div className="groups-section-title">
+                    {isBusinessGroup ? `Post an update to ${selectedGroup.name}` : `Post a moment to ${selectedGroup.name}`}
+                  </div>
                   <form className="group-moment-composer" onSubmit={(e) => void handlePostGroupMoment(e)}>
                     <div className="group-moment-row">
                       <input
@@ -3581,6 +3590,8 @@ export function GroupsModal({
                       </button>
                     </div>
                   </form>
+                    </>
+                  )}
 
                   <div className="groups-section-title" style={{ marginTop: 18 }}>
                     Members ({members.length})
