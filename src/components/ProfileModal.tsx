@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { motion } from 'framer-motion';
 import {
   Bell,
@@ -6,9 +6,12 @@ import {
   Check,
   Copy,
   Gift,
+  KeyRound,
   Lock,
   Plus,
   Share2,
+  ShieldCheck,
+  Smartphone,
   Trash2,
   Upload,
   User,
@@ -17,10 +20,13 @@ import {
 import {
   fetchAffiliateSummary,
   formatCloudError,
+  hashSecurityPin,
   removeProfileAvatarObject,
+  updateProfileSecurityPin,
   updateUserProfile,
   uploadProfileAvatar,
 } from '../lib/cloudStore';
+import { requireSupabase } from '../lib/supabase';
 import {
   formatBytes,
   type AffiliateSummary,
@@ -42,6 +48,7 @@ export function ProfileModal({
   planLimit,
   initialAvatarSignedUrl,
   initialSection = 'profile',
+  onSecurityPinUpdated,
   onClose,
   onSaved,
 }: {
@@ -49,6 +56,7 @@ export function ProfileModal({
   planLimit: PlanLimitRow;
   initialAvatarSignedUrl: string;
   initialSection?: 'profile' | 'referrals';
+  onSecurityPinUpdated?: (updatedProfile: ProfileRow) => void;
   onClose: () => void;
   onSaved: (updatedProfile: ProfileRow, updatedAvatarSignedUrl: string) => void;
 }) {
@@ -70,6 +78,199 @@ export function ProfileModal({
   const [affiliateLoading, setAffiliateLoading] = useState(true);
   const [copiedReferral, setCopiedReferral] = useState(false);
   const referralSectionRef = useRef<HTMLElement | null>(null);
+
+  // TOTP 2FA state
+  const [mfaLoading, setMfaLoading] = useState(true);
+  const [activeTotpFactor, setActiveTotpFactor] = useState<{
+    id: string;
+    friendly_name?: string;
+  } | null>(null);
+  const [pendingTotp, setPendingTotp] = useState<{
+    factorId: string;
+    qrCode: string;
+    secret: string;
+  } | null>(null);
+  const [totpVerifyCode, setTotpVerifyCode] = useState('');
+  const [copiedTotpSecret, setCopiedTotpSecret] = useState(false);
+  const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaNotice, setMfaNotice] = useState('');
+  const [mfaError, setMfaError] = useState('');
+
+  // App Security PIN state
+  const [pinEnabled, setPinEnabled] = useState<boolean>(
+    Boolean(profile.pin_lock_enabled && profile.security_pin_hash)
+  );
+  const [newPin, setNewPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinNotice, setPinNotice] = useState('');
+  const [pinError, setPinError] = useState('');
+
+  const loadTotpFactors = useCallback(async () => {
+    setMfaLoading(true);
+    try {
+      const supabase = requireSupabase();
+      const { data, error: listErr } = await supabase.auth.mfa.listFactors();
+      if (listErr) throw listErr;
+      const verified = data?.totp?.find((f) => f.status === 'verified') ?? null;
+      setActiveTotpFactor(verified ? { id: verified.id, friendly_name: verified.friendly_name } : null);
+    } catch {
+      setActiveTotpFactor(null);
+    } finally {
+      setMfaLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadTotpFactors();
+  }, [loadTotpFactors]);
+
+  const handleStartEnroll2fa = async () => {
+    setMfaError('');
+    setMfaNotice('');
+    setMfaBusy(true);
+    try {
+      const supabase = requireSupabase();
+      const { data: existing } = await supabase.auth.mfa.listFactors();
+      for (const f of existing?.totp ?? []) {
+        if (f.status !== 'verified') {
+          await supabase.auth.mfa.unenroll({ factorId: f.id }).catch(() => {});
+        }
+      }
+      const { data, error: enrollErr } = await supabase.auth.mfa.enroll({
+        factorType: 'totp',
+        friendlyName: 'Moments365days',
+      });
+      if (enrollErr || !data?.id || !data.totp) {
+        throw enrollErr ?? new Error('Could not initialize Authenticator setup.');
+      }
+      setPendingTotp({
+        factorId: data.id,
+        qrCode: data.totp.qr_code,
+        secret: data.totp.secret,
+      });
+      setTotpVerifyCode('');
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Could not enable 2FA.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleConfirmEnroll2fa = async () => {
+    if (!pendingTotp) return;
+    const cleanCode = totpVerifyCode.replace(/\D/g, '').trim();
+    if (cleanCode.length !== 6) {
+      setMfaError('Enter the 6-digit code shown in your authenticator app.');
+      return;
+    }
+    setMfaError('');
+    setMfaNotice('');
+    setMfaBusy(true);
+    try {
+      const supabase = requireSupabase();
+      const { data: chData, error: chErr } = await supabase.auth.mfa.challenge({
+        factorId: pendingTotp.factorId,
+      });
+      if (chErr || !chData?.id) {
+        throw chErr ?? new Error('Could not create 2FA verification challenge.');
+      }
+      const { error: verErr } = await supabase.auth.mfa.verify({
+        factorId: pendingTotp.factorId,
+        challengeId: chData.id,
+        code: cleanCode,
+      });
+      if (verErr) throw verErr;
+      setPendingTotp(null);
+      setTotpVerifyCode('');
+      setMfaNotice('Two-Factor Authenticator (TOTP) is now active on your account.');
+      await loadTotpFactors();
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Verification failed. Check your code.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleDisable2fa = async () => {
+    if (!activeTotpFactor) return;
+    setMfaError('');
+    setMfaNotice('');
+    setMfaBusy(true);
+    try {
+      const supabase = requireSupabase();
+      const { error: unErr } = await supabase.auth.mfa.unenroll({ factorId: activeTotpFactor.id });
+      if (unErr) throw unErr;
+      setActiveTotpFactor(null);
+      setPendingTotp(null);
+      setMfaNotice('Two-Factor Authentication has been disabled.');
+    } catch (err) {
+      setMfaError(err instanceof Error ? err.message : 'Could not disable 2FA.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleSaveSecurityPin = async () => {
+    setPinError('');
+    setPinNotice('');
+    if (!/^\d{4,6}$/.test(newPin)) {
+      setPinError('Security PIN must be 4 to 6 numeric digits.');
+      return;
+    }
+    if (newPin !== confirmPin) {
+      setPinError('PIN entries do not match.');
+      return;
+    }
+    setPinBusy(true);
+    try {
+      const hashed = await hashSecurityPin(newPin);
+      const updated = await updateProfileSecurityPin(profile.id, {
+        security_pin_hash: hashed,
+        pin_lock_enabled: true,
+      });
+      try {
+        window.sessionStorage.setItem(`m365_pin_unlocked:${profile.id}`, 'true');
+      } catch {
+        /* ignore */
+      }
+      setPinEnabled(true);
+      setNewPin('');
+      setConfirmPin('');
+      setPinNotice('4–6 digit Security PIN saved and enabled.');
+      onSecurityPinUpdated?.(updated);
+    } catch (err) {
+      setPinError(formatCloudError(err));
+    } finally {
+      setPinBusy(false);
+    }
+  };
+
+  const handleDisableSecurityPin = async () => {
+    setPinError('');
+    setPinNotice('');
+    setPinBusy(true);
+    try {
+      const updated = await updateProfileSecurityPin(profile.id, {
+        security_pin_hash: null,
+        pin_lock_enabled: false,
+      });
+      try {
+        window.sessionStorage.removeItem(`m365_pin_unlocked:${profile.id}`);
+      } catch {
+        /* ignore */
+      }
+      setPinEnabled(false);
+      setNewPin('');
+      setConfirmPin('');
+      setPinNotice('App Security PIN disabled.');
+      onSecurityPinUpdated?.(updated);
+    } catch (err) {
+      setPinError(formatCloudError(err));
+    } finally {
+      setPinBusy(false);
+    }
+  };
 
   const isProOrPrime = profile.plan === 'pro' || profile.plan === 'prime';
   const affiliateCode = profile.affiliate_code?.trim() || '';
@@ -375,6 +576,201 @@ export function ProfileModal({
             <Check size={14} /> {saving ? 'Saving profile...' : 'Save profile'}
           </button>
         </form>
+
+        <section className="security-panel" aria-label="Security: Two-factor authentication and App PIN">
+          <div className="security-panel-head">
+            <div className="eyebrow">
+              <ShieldCheck size={12} /> SECURITY (2FA &amp; PIN)
+            </div>
+            <h3>Protect your account &amp; private vault</h3>
+          </div>
+
+          <div className="security-card">
+            <div className="security-card-top">
+              <div>
+                <strong>
+                  <Smartphone size={14} /> Authenticator App 2FA (TOTP)
+                </strong>
+                <p>
+                  Require a 6-digit code from Google Authenticator, Authy, or 1Password when signing in.
+                </p>
+              </div>
+              {mfaLoading ? (
+                <span className="security-pill">Checking...</span>
+              ) : activeTotpFactor ? (
+                <span className="security-pill is-on">Enabled</span>
+              ) : (
+                <span className="security-pill">Off</span>
+              )}
+            </div>
+
+            {mfaError && (
+              <p className="editor-error" role="alert">
+                {mfaError}
+              </p>
+            )}
+            {mfaNotice && (
+              <p className="editor-info" role="status">
+                {mfaNotice}
+              </p>
+            )}
+
+            {!mfaLoading && !activeTotpFactor && !pendingTotp && (
+              <button
+                type="button"
+                className="share-chip"
+                disabled={mfaBusy}
+                onClick={() => void handleStartEnroll2fa()}
+              >
+                <ShieldCheck size={12} /> {mfaBusy ? 'Preparing QR...' : 'Enable Authenticator 2FA'}
+              </button>
+            )}
+
+            {pendingTotp && (
+              <div className="totp-enroll-box">
+                <div className="totp-qr-wrap">
+                  <img
+                    src={
+                      pendingTotp.qrCode.startsWith('data:')
+                        ? pendingTotp.qrCode
+                        : `data:image/svg+xml;utf8,${encodeURIComponent(pendingTotp.qrCode)}`
+                    }
+                    alt="Scan QR code with your Authenticator app"
+                  />
+                </div>
+                <div className="totp-enroll-details">
+                  <p>1. Scan this QR code or enter the setup secret manually:</p>
+                  <div className="totp-secret-row">
+                    <code>{pendingTotp.secret}</code>
+                    <button
+                      type="button"
+                      className="share-chip"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(pendingTotp.secret);
+                        setCopiedTotpSecret(true);
+                        window.setTimeout(() => setCopiedTotpSecret(false), 1600);
+                      }}
+                    >
+                      {copiedTotpSecret ? <Check size={11} /> : <Copy size={11} />}{' '}
+                      {copiedTotpSecret ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <p>2. Enter the 6-digit code from your app to activate:</p>
+                  <div className="totp-verify-row">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      maxLength={6}
+                      placeholder="6-digit code"
+                      value={totpVerifyCode}
+                      onChange={(e) => setTotpVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    />
+                    <button
+                      type="button"
+                      className="button button-dark"
+                      disabled={mfaBusy || totpVerifyCode.length !== 6}
+                      onClick={() => void handleConfirmEnroll2fa()}
+                    >
+                      {mfaBusy ? 'Verifying...' : 'Verify & Activate'}
+                    </button>
+                    <button
+                      type="button"
+                      className="remove-photo"
+                      disabled={mfaBusy}
+                      onClick={() => setPendingTotp(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {activeTotpFactor && (
+              <div className="security-card-actions">
+                <button
+                  type="button"
+                  className="remove-photo danger"
+                  disabled={mfaBusy}
+                  onClick={() => void handleDisable2fa()}
+                >
+                  {mfaBusy ? 'Updating...' : 'Disable 2FA Authenticator'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="security-card">
+            <div className="security-card-top">
+              <div>
+                <strong>
+                  <KeyRound size={14} /> 4–6 Digit App Security PIN Lock
+                </strong>
+                <p>
+                  Lock your Moments365days vault behind a numeric keypad whenever opened or locked manually.
+                </p>
+              </div>
+              <span className={`security-pill ${pinEnabled ? 'is-on' : ''}`}>
+                {pinEnabled ? 'Enabled' : 'Off'}
+              </span>
+            </div>
+
+            {pinError && (
+              <p className="editor-error" role="alert">
+                {pinError}
+              </p>
+            )}
+            {pinNotice && (
+              <p className="editor-info" role="status">
+                {pinNotice}
+              </p>
+            )}
+
+            <div className="pin-setup-grid">
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                placeholder={pinEnabled ? 'New 4–6 digit PIN' : 'Enter 4–6 digit PIN'}
+                value={newPin}
+                onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              />
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={6}
+                placeholder="Confirm PIN"
+                value={confirmPin}
+                onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              />
+            </div>
+
+            <div className="security-card-actions">
+              <button
+                type="button"
+                className="share-chip"
+                disabled={pinBusy || newPin.length < 4 || confirmPin.length < 4}
+                onClick={() => void handleSaveSecurityPin()}
+              >
+                <Lock size={12} />{' '}
+                {pinBusy ? 'Saving PIN...' : pinEnabled ? 'Change Security PIN' : 'Enable Security PIN'}
+              </button>
+              {pinEnabled && (
+                <button
+                  type="button"
+                  className="remove-photo danger"
+                  disabled={pinBusy}
+                  onClick={() => void handleDisableSecurityPin()}
+                >
+                  Disable PIN Lock
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
 
         <section
           ref={referralSectionRef}

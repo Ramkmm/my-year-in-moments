@@ -54,7 +54,7 @@ import { requireSupabase } from './supabase';
 const BUCKET = 'moments';
 const BASE_PROFILE_SELECT =
   'id, email, display_name, avatar_url, date_of_birth, marriage_anniversary, other_occasions, group_notifications_enabled, plan, storage_used_bytes, created_at, updated_at';
-const PROFILE_SELECT = `${BASE_PROFILE_SELECT}, affiliate_code, referred_by`;
+const PROFILE_SELECT = `${BASE_PROFILE_SELECT}, affiliate_code, referred_by, security_pin_hash, pin_lock_enabled`;
 const REFERRAL_STORAGE_KEY = 'm365_ref_code';
 
 export function captureReferralCodeFromUrl(): string {
@@ -104,7 +104,49 @@ function normalizeProfileRow(raw: ProfileRow): ProfileRow {
     group_notifications_enabled: Boolean(raw.group_notifications_enabled),
     affiliate_code: raw.affiliate_code ?? null,
     referred_by: raw.referred_by ?? null,
+    security_pin_hash: raw.security_pin_hash ?? null,
+    pin_lock_enabled: Boolean(raw.pin_lock_enabled),
   };
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export async function hashSecurityPin(pin: string): Promise<string> {
+  const cleanPin = pin.trim();
+  if (!/^\d{4,6}$/.test(cleanPin)) {
+    throw new Error('Security PIN must be 4 to 6 digits.');
+  }
+  const saltBytes = new Uint8Array(16);
+  window.crypto.getRandomValues(saltBytes);
+  const saltHex = Array.from(saltBytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  const hashHex = await sha256Hex(`${saltHex}:${cleanPin}`);
+  return `${saltHex}:${hashHex}`;
+}
+
+export async function verifySecurityPinHash(
+  pin: string,
+  storedHash: string | null | undefined
+): Promise<boolean> {
+  if (!storedHash) return false;
+  const cleanPin = pin.trim();
+  if (!/^\d{4,6}$/.test(cleanPin)) return false;
+  const sep = storedHash.indexOf(':');
+  if (sep > 0) {
+    const salt = storedHash.slice(0, sep);
+    const expected = storedHash.slice(sep + 1);
+    const actual = await sha256Hex(`${salt}:${cleanPin}`);
+    return actual === expected;
+  }
+  const actual = await sha256Hex(cleanPin);
+  return actual === storedHash;
 }
 
 export function formatCloudError(
@@ -1031,6 +1073,88 @@ export async function updateUserProfile(
 
   if (error || !data) throw new Error(formatCloudError(error));
   return normalizeProfileRow(data);
+}
+
+export async function updateProfileSecurityPin(
+  userId: string,
+  payload: {
+    security_pin_hash: string | null;
+    pin_lock_enabled: boolean;
+  }
+): Promise<ProfileRow> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from('profiles')
+    .update({
+      security_pin_hash: payload.security_pin_hash,
+      pin_lock_enabled: payload.pin_lock_enabled,
+    })
+    .eq('id', userId)
+    .select(PROFILE_SELECT)
+    .single<ProfileRow>();
+
+  if (error || !data) throw new Error(formatCloudError(error));
+  return normalizeProfileRow(data);
+}
+
+export async function createRazorpayOrder(plan: 'pro' | 'prime'): Promise<{
+  orderId: string;
+  amountPaise: number;
+  currency: string;
+  keyId: string;
+  plan: string;
+}> {
+  const accessToken = await getSupabaseAccessToken();
+  if (!accessToken) {
+    throw new Error('Please log in before upgrading your plan.');
+  }
+  const res = await fetch('/api/razorpay/create-order', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({ plan }),
+  });
+  const { data, errorMessage } = await readStorageApiResponse<{
+    orderId: string;
+    amountPaise: number;
+    currency: string;
+    keyId: string;
+    plan: string;
+  }>(res, 'Could not start Razorpay checkout');
+  if (!res.ok || !data?.orderId || !data?.keyId) {
+    throw new Error(errorMessage || 'Could not create Razorpay order.');
+  }
+  return data;
+}
+
+export async function verifyRazorpayPayment(payload: {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+  plan: 'pro' | 'prime';
+}): Promise<{ verified: boolean; plan: PlanTier }> {
+  const accessToken = await getSupabaseAccessToken();
+  if (!accessToken) {
+    throw new Error('Session expired before payment verification. Please contact support with your Payment ID.');
+  }
+  const res = await fetch('/api/razorpay/verify-payment', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const { data, errorMessage } = await readStorageApiResponse<{
+    verified: boolean;
+    plan: PlanTier;
+  }>(res, 'Payment verification failed');
+  if (!res.ok || !data?.verified) {
+    throw new Error(errorMessage || 'Could not verify Razorpay payment.');
+  }
+  return data;
 }
 
 export async function fetchAffiliateSummary(userId: string): Promise<AffiliateSummary> {

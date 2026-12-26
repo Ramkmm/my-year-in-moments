@@ -1,16 +1,139 @@
+import { useState } from 'react';
 import { motion } from 'framer-motion';
-import { Check, Crown, Lock, Sparkles, X } from 'lucide-react';
+import { Check, CreditCard, Crown, Lock, Sparkles, X } from 'lucide-react';
+import { createRazorpayOrder, verifyRazorpayPayment } from '../lib/cloudStore';
 import { formatBytes, type PlanLimitRow, type PlanTier, type ProfileRow } from '../types/journal';
+import type { LegalTab } from './LegalModal';
+
+type RazorpaySuccessResponse = {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+};
+
+type RazorpayConstructor = new (options: Record<string, unknown>) => {
+  open: () => void;
+  on: (event: string, cb: (res: { error?: { description?: string } }) => void) => void;
+};
+
+function loadRazorpayCheckoutScript(): Promise<RazorpayConstructor> {
+  return new Promise((resolve, reject) => {
+    const win = window as unknown as { Razorpay?: RazorpayConstructor };
+    if (win.Razorpay) {
+      resolve(win.Razorpay);
+      return;
+    }
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://checkout.razorpay.com/v1/checkout.js"]'
+    );
+    if (existing) {
+      existing.addEventListener('load', () => {
+        if (win.Razorpay) resolve(win.Razorpay);
+        else reject(new Error('Razorpay Checkout failed to initialize.'));
+      });
+      existing.addEventListener('error', () =>
+        reject(new Error('Could not load Razorpay Checkout script.'))
+      );
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    script.async = true;
+    script.onload = () => {
+      if (win.Razorpay) resolve(win.Razorpay);
+      else reject(new Error('Razorpay Checkout failed to initialize.'));
+    };
+    script.onerror = () => reject(new Error('Could not load Razorpay Checkout script.'));
+    document.body.appendChild(script);
+  });
+}
 
 export function PlansModal({
   profile,
   planLimits,
+  onRequireAuth,
+  onOpenLegal,
+  onUpgraded,
   onClose,
 }: {
   profile: ProfileRow | null;
   planLimits: Record<PlanTier, PlanLimitRow>;
+  onRequireAuth?: () => void;
+  onOpenLegal?: (tab: LegalTab) => void;
+  onUpgraded?: (newPlan: PlanTier) => void | Promise<void>;
   onClose: () => void;
 }) {
+  const [upgradingTier, setUpgradingTier] = useState<'pro' | 'prime' | ''>('');
+  const [checkoutError, setCheckoutError] = useState('');
+  const [checkoutNotice, setCheckoutNotice] = useState('');
+
+  const startRazorpayUpgrade = async (targetTier: 'pro' | 'prime') => {
+    setCheckoutError('');
+    setCheckoutNotice('');
+    if (!profile) {
+      onClose();
+      onRequireAuth?.();
+      return;
+    }
+    setUpgradingTier(targetTier);
+    try {
+      const [RazorpayCtor, order] = await Promise.all([
+        loadRazorpayCheckoutScript(),
+        createRazorpayOrder(targetTier),
+      ]);
+
+      const rzp = new RazorpayCtor({
+        key: order.keyId,
+        amount: order.amountPaise,
+        currency: order.currency,
+        name: 'Moments365days',
+        description: `${targetTier === 'prime' ? 'Prime' : 'Pro'} Annual Plan (1 Year)`,
+        order_id: order.orderId,
+        prefill: {
+          name: profile.display_name || undefined,
+          email: profile.email || undefined,
+        },
+        theme: {
+          color: '#211c25',
+        },
+        modal: {
+          ondismiss: () => {
+            setUpgradingTier('');
+          },
+        },
+        handler: async (response: RazorpaySuccessResponse) => {
+          try {
+            const verified = await verifyRazorpayPayment({
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+              plan: targetTier,
+            });
+            setCheckoutNotice(
+              `Payment verified! Welcome to Moments365days ${verified.plan.toUpperCase()}.`
+            );
+            await onUpgraded?.(verified.plan);
+          } catch (err) {
+            setCheckoutError(
+              err instanceof Error ? err.message : 'Payment could not be verified.'
+            );
+          } finally {
+            setUpgradingTier('');
+          }
+        },
+      });
+
+      rzp.on('payment.failed', (evt) => {
+        setCheckoutError(evt.error?.description || 'Razorpay payment did not complete.');
+        setUpgradingTier('');
+      });
+
+      rzp.open();
+    } catch (err) {
+      setCheckoutError(err instanceof Error ? err.message : 'Could not open Razorpay Checkout.');
+      setUpgradingTier('');
+    }
+  };
   const tiers: {
     tier: PlanTier;
     title: string;
@@ -88,6 +211,17 @@ export function PlansModal({
               <span>Compare annual storage &amp; Private Circle features below.</span>
             </div>
           </div>
+        )}
+
+        {checkoutError && (
+          <p className="editor-error" role="alert" style={{ marginBottom: 12 }}>
+            {checkoutError}
+          </p>
+        )}
+        {checkoutNotice && (
+          <p className="editor-info" role="status" style={{ marginBottom: 12 }}>
+            {checkoutNotice}
+          </p>
         )}
 
         <div className="plans-grid">
@@ -177,6 +311,28 @@ export function PlansModal({
                     </li>
                   ))}
                 </ul>
+
+                {(tier === 'pro' || tier === 'prime') && (
+                  <div className="plan-tier-cta">
+                    {isCurrent ? (
+                      <span className="plan-active-note">Your active annual plan</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="button button-dark plan-upgrade-btn"
+                        disabled={Boolean(upgradingTier)}
+                        onClick={() => void startRazorpayUpgrade(tier)}
+                      >
+                        <CreditCard size={14} />{' '}
+                        {upgradingTier === tier
+                          ? 'Opening Razorpay...'
+                          : profile
+                            ? `Upgrade to ${title} (₹${lim.yearly_price_inr.toLocaleString('en-IN')}/yr)`
+                            : `Sign in to Upgrade (₹${lim.yearly_price_inr.toLocaleString('en-IN')}/yr)`}
+                      </button>
+                    )}
+                  </div>
+                )}
               </section>
             );
           })}
@@ -189,6 +345,22 @@ export function PlansModal({
             updated as storage needs grow.
           </span>
         </p>
+
+        {onOpenLegal && (
+          <div className="plans-legal-links">
+            <button type="button" onClick={() => onOpenLegal('terms')}>
+              Terms &amp; Conditions
+            </button>
+            <span>·</span>
+            <button type="button" onClick={() => onOpenLegal('privacy')}>
+              Privacy Policy
+            </button>
+            <span>·</span>
+            <button type="button" onClick={() => onOpenLegal('refund')}>
+              Cancellation &amp; Refund Policy
+            </button>
+          </div>
+        )}
       </motion.div>
     </div>
   );

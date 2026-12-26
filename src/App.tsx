@@ -18,6 +18,7 @@ import {
   Gift,
   Heart,
   Layers3,
+  Lock,
   LogIn,
   LogOut,
   MapPin,
@@ -49,7 +50,9 @@ import {
 import { ChapterLightbox, type LightboxChapterItem } from './components/ChapterLightbox';
 import { DemoTourModal } from './components/DemoTourModal';
 import { GroupsModal } from './components/GroupsModal';
+import { LegalModal, type LegalTab } from './components/LegalModal';
 import { EditorThumb, GalleryThumb, PhotoSurface } from './components/PhotoSurface';
+import { PinLockOverlay } from './components/PinLockOverlay';
 import { PlansModal } from './components/PlansModal';
 import { ProfileModal } from './components/ProfileModal';
 import { ShareControls } from './components/ShareControls';
@@ -233,16 +236,33 @@ function parseGroupMeetingHash(hash: string): { groupId: string; meetingId: stri
   return { groupId, meetingId };
 }
 
-function parseRoutePath(pathname: string): { shareSlug: string; inviteToken: string } {
+function parseRoutePath(pathname: string): {
+  shareSlug: string;
+  inviteToken: string;
+  legalTab: LegalTab | null;
+} {
   const shareMatch = /^\/share\/([^/]+)\/?$/.exec(pathname);
   if (shareMatch) {
-    return { shareSlug: decodeURIComponent(shareMatch[1]), inviteToken: '' };
+    return { shareSlug: decodeURIComponent(shareMatch[1]), inviteToken: '', legalTab: null };
   }
   const inviteMatch = /^\/invite\/(.+)$/.exec(pathname);
   if (inviteMatch) {
-    return { shareSlug: '', inviteToken: extractInviteToken(decodeURIComponent(inviteMatch[1])) };
+    return {
+      shareSlug: '',
+      inviteToken: extractInviteToken(decodeURIComponent(inviteMatch[1])),
+      legalTab: null,
+    };
   }
-  return { shareSlug: '', inviteToken: '' };
+  if (/^\/terms\/?$/i.test(pathname)) {
+    return { shareSlug: '', inviteToken: '', legalTab: 'terms' };
+  }
+  if (/^\/privacy\/?$/i.test(pathname)) {
+    return { shareSlug: '', inviteToken: '', legalTab: 'privacy' };
+  }
+  if (/^\/(refund|refund-policy|cancellation-refund)\/?$/i.test(pathname)) {
+    return { shareSlug: '', inviteToken: '', legalTab: 'refund' };
+  }
+  return { shareSlug: '', inviteToken: '', legalTab: null };
 }
 
 function App() {
@@ -254,6 +274,7 @@ function App() {
     return {
       shareSlug: parsed.shareSlug,
       inviteToken: parsed.inviteToken || readStoredInviteToken(),
+      legalTab: parsed.legalTab,
     };
   });
 
@@ -266,6 +287,7 @@ function App() {
       setRoute({
         shareSlug: parsed.shareSlug,
         inviteToken: parsed.inviteToken || readStoredInviteToken(),
+        legalTab: parsed.legalTab,
       });
     };
     window.addEventListener('popstate', onPopState);
@@ -287,6 +309,7 @@ function App() {
   return (
     <MainApp
       initialInviteToken={route.inviteToken}
+      initialLegalTab={route.legalTab}
       onConsumeInviteToken={() => {
         saveStoredInviteToken('');
         if (window.location.pathname.startsWith('/invite/')) {
@@ -300,9 +323,11 @@ function App() {
 
 function MainApp({
   initialInviteToken,
+  initialLegalTab,
   onConsumeInviteToken,
 }: {
   initialInviteToken: string;
+  initialLegalTab: LegalTab | null;
   onConsumeInviteToken: () => void;
 }) {
   const initialLocal = useMemo(() => loadInitialLocalState(), []);
@@ -330,7 +355,10 @@ function MainApp({
   const [migrationDismissed, setMigrationDismissed] = useState<boolean>(false);
 
   // Modals & UI state
-  const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | null>(null);
+  const [authModalMode, setAuthModalMode] = useState<'login' | 'signup' | 'mfa' | null>(null);
+  const [legalTab, setLegalTab] = useState<LegalTab | null>(initialLegalTab);
+  const [mfaPending, setMfaPending] = useState<boolean>(false);
+  const [pinUnlockedUserId, setPinUnlockedUserId] = useState<string>('');
   const [groupsOpen, setGroupsOpen] = useState<boolean>(false);
   const [pendingMeetingLink, setPendingMeetingLink] = useState<{
     groupId: string;
@@ -370,6 +398,10 @@ function MainApp({
   const [saveNotice, setSaveNotice] = useState<string>('');
   const [storageWarning, setStorageWarning] = useState<string>('');
   const noticeTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    setLegalTab(initialLegalTab);
+  }, [initialLegalTab]);
 
   useEffect(() => {
     captureReferralCodeFromUrl();
@@ -500,7 +532,36 @@ function MainApp({
       return;
     }
 
+    const client = supabase;
     let mounted = true;
+
+    const verifySessionAalAndLoad = async (user: User, promptMfaIfNeeded: boolean) => {
+      try {
+        const { data: aalData } = await client.auth.mfa.getAuthenticatorAssuranceLevel();
+        if (!mounted) return;
+        if (aalData?.nextLevel === 'aal2' && aalData.currentLevel !== 'aal2') {
+          setMfaPending(true);
+          if (promptMfaIfNeeded) {
+            setAuthModalMode('mfa');
+          }
+          return;
+        }
+      } catch {
+        // Proceed cleanly if MFA assurance check is unavailable.
+      }
+      setMfaPending(false);
+      try {
+        if (window.sessionStorage.getItem(`m365_pin_unlocked:${user.id}`) === 'true') {
+          setPinUnlockedUserId(user.id);
+        }
+      } catch {
+        /* ignore */
+      }
+      void loadCloudDataForUser(user);
+      if (initialInviteToken) {
+        setGroupsOpen(true);
+      }
+    };
 
     supabase.auth
       .getSession()
@@ -510,10 +571,7 @@ function MainApp({
         setAuthUser(user);
         setAuthReady(true);
         if (user) {
-          void loadCloudDataForUser(user);
-          if (initialInviteToken) {
-            setGroupsOpen(true);
-          }
+          void verifySessionAalAndLoad(user, true);
         }
       })
       .catch(() => {
@@ -549,6 +607,8 @@ function MainApp({
         setEditorOpen(false);
         setIsFullscreen(false);
         setNewYearbookOpen(false);
+        setMfaPending(false);
+        setPinUnlockedUserId('');
 
         const local = loadInitialLocalState();
         setStory(local.story);
@@ -558,10 +618,9 @@ function MainApp({
       }
 
       if (event === 'SIGNED_IN') {
-        void loadCloudDataForUser(nextUser);
-        if (initialInviteToken) {
-          setGroupsOpen(true);
-        }
+        void verifySessionAalAndLoad(nextUser, false);
+      } else if (event === 'MFA_CHALLENGE_VERIFIED') {
+        void verifySessionAalAndLoad(nextUser, false);
       }
     });
 
@@ -1239,6 +1298,23 @@ function MainApp({
                 )}{' '}
                 Profile
               </button>
+              {profile?.pin_lock_enabled && profile?.security_pin_hash && (
+                <button
+                  type="button"
+                  className="nav-auth-btn"
+                  title="Lock vault with Security PIN"
+                  onClick={() => {
+                    try {
+                      window.sessionStorage.removeItem(`m365_pin_unlocked:${authUser.id}`);
+                    } catch {
+                      /* ignore */
+                    }
+                    setPinUnlockedUserId('');
+                  }}
+                >
+                  <Lock size={12} /> Lock Vault
+                </button>
+              )}
               <button type="button" className="nav-auth-btn" onClick={() => void handleSignOut()}>
                 <LogOut size={13} /> Log out
               </button>
@@ -1293,6 +1369,23 @@ function MainApp({
               >
                 <UserIcon size={12} />
               </button>
+              {profile?.pin_lock_enabled && profile?.security_pin_hash && (
+                <button
+                  type="button"
+                  className="mobile-edit-pill"
+                  aria-label="Lock Vault"
+                  onClick={() => {
+                    try {
+                      window.sessionStorage.removeItem(`m365_pin_unlocked:${authUser.id}`);
+                    } catch {
+                      /* ignore */
+                    }
+                    setPinUnlockedUserId('');
+                  }}
+                >
+                  <Lock size={12} />
+                </button>
+              )}
               <button type="button" className="mobile-edit-pill" onClick={() => void handleSignOut()}>
                 <LogOut size={12} />
               </button>
@@ -2124,19 +2217,95 @@ function MainApp({
           <BrandLogo size={22} />
         </a>
         <span>MADE OF THE MOMENTS YOU KEEP.</span>
+        <nav className="footer-legal-nav" aria-label="Legal policies">
+          <button
+            type="button"
+            onClick={() => {
+              window.history.pushState({}, '', '/terms');
+              setLegalTab('terms');
+            }}
+          >
+            Terms &amp; Conditions
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              window.history.pushState({}, '', '/privacy');
+              setLegalTab('privacy');
+            }}
+          >
+            Privacy Policy
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              window.history.pushState({}, '', '/refund');
+              setLegalTab('refund');
+            }}
+          >
+            Cancellation &amp; Refund
+          </button>
+        </nav>
         <button type="button" onClick={() => openEditor(false)}>
           <Pencil size={12} /> YOUR YEAR, YOUR WORDS
         </button>
       </footer>
 
       <AnimatePresence>
+        {legalTab && (
+          <LegalModal
+            activeTab={legalTab}
+            onChangeTab={(next) => {
+              const targetPath =
+                next === 'terms' ? '/terms' : next === 'privacy' ? '/privacy' : '/refund';
+              window.history.replaceState({}, '', targetPath);
+              setLegalTab(next);
+            }}
+            onClose={() => {
+              if (/^\/(terms|privacy|refund|refund-policy|cancellation-refund)\/?$/i.test(window.location.pathname)) {
+                window.history.replaceState({}, '', '/');
+              }
+              setLegalTab(null);
+            }}
+          />
+        )}
+      </AnimatePresence>
+
+      {authUser &&
+        !mfaPending &&
+        profile?.pin_lock_enabled &&
+        profile?.security_pin_hash &&
+        pinUnlockedUserId !== authUser.id && (
+          <PinLockOverlay
+            userDisplayName={profile.display_name || profile.email}
+            pinHash={profile.security_pin_hash}
+            onUnlock={() => {
+              try {
+                window.sessionStorage.setItem(`m365_pin_unlocked:${authUser.id}`, 'true');
+              } catch {
+                /* ignore */
+              }
+              setPinUnlockedUserId(authUser.id);
+            }}
+            onSignOut={() => void handleSignOut()}
+          />
+        )}
+
+      <AnimatePresence>
         {authModalMode && (
           <AuthModal
             initialMode={authModalMode}
             onClose={() => setAuthModalMode(null)}
+            onOpenLegal={(tab) => {
+              setLegalTab(tab);
+            }}
             onSuccess={(msg) => {
               setAuthModalMode(null);
+              setMfaPending(false);
               showSaveNotice(msg);
+              if (authUser) {
+                void loadCloudDataForUser(authUser);
+              }
             }}
           />
         )}
@@ -2210,6 +2379,12 @@ function MainApp({
             planLimit={activePlanLimit}
             initialAvatarSignedUrl={avatarSignedUrl}
             initialSection={profileInitialSection}
+            onSecurityPinUpdated={(updated) => {
+              setProfile(updated);
+              if (updated.pin_lock_enabled) {
+                setPinUnlockedUserId(authUser.id);
+              }
+            }}
             onClose={() => setProfileOpen(false)}
             onSaved={(updated, updatedAvatarUrl) => {
               setProfile(updated);
@@ -2244,6 +2419,19 @@ function MainApp({
           <PlansModal
             profile={profile}
             planLimits={planLimits ?? DEFAULT_PLAN_LIMITS}
+            onRequireAuth={() => setAuthModalMode('login')}
+            onOpenLegal={(tab) => setLegalTab(tab)}
+            onUpgraded={async (newPlan) => {
+              if (authUser) {
+                await fetchProfileAndLimits(authUser.id)
+                  .then(({ profile: refreshed, planLimits: nextLimits }) => {
+                    setProfile(refreshed);
+                    setPlanLimits(nextLimits);
+                  })
+                  .catch(() => {});
+              }
+              showSaveNotice(`Upgraded to Moments365days ${newPlan.toUpperCase()}!`);
+            }}
             onClose={() => setPlansOpen(false)}
           />
         )}

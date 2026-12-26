@@ -131,6 +131,8 @@ export interface ProfileRow {
   storage_used_bytes: number;
   affiliate_code?: string | null;
   referred_by?: string | null;
+  security_pin_hash?: string | null;
+  pin_lock_enabled?: boolean;
   created_at: string;
   updated_at: string;
 }
